@@ -2,10 +2,14 @@ import { withChild } from "../abortable"
 import { config as rootConfig } from "../config"
 import { events } from "../events"
 import { hooks } from "../hooks"
-import { createLogger } from "../log"
 import { connectPc } from "../pc"
 import { Abortable, DHConnectionEventTypes, DHConnectionEvents, DHInputMessage, Diff, Logger } from "../types"
-import { createVoiceMessageAdapter, PROTOCOL_VERSION, VoiceClientFrame, VoiceMessageAdapter } from "../voice/adapter"
+import { createVoiceMessageAdapter, PROTOCOL_VERSION, VoiceMessageAdapter } from "../voice/adapter"
+import {
+  VoiceProtocolError, voiceClientWebSocketUrl, sendVoiceClientMessage, validateVoiceSessionId,
+  isFrontendToolCall, isSerializedFrontendToolResult, sanitizeFrontendToolResult, FRONTEND_TOOL_FAILURE,
+} from '../voice/conversationProtocol'
+export { VoiceProtocolError, voiceClientWebSocketUrl, sendVoiceClientMessage } from '../voice/conversationProtocol'
 import {
   createChannelBindingToolHandler,
   type VoiceClientToolCall,
@@ -15,12 +19,9 @@ import {
 import { createVoiceMicrophone } from "../voice/microphone"
 import { createVoiceInputControl } from '../voice/inputControl'
 import { DH2DConnection, DH2DPlayerElements, ResolvedDH2DSessionConfig } from "./types"
-import { avatarTimingNow, createAvatarPlayback, AvatarFrameContext, type AvatarFrameRequester } from "./avatarMedia"
-import type { AvatarTrackStripeSource } from './avatarStripeTrackPipeline'
+import { avatarTimingNow, createAvatarPlayback, AvatarFrameContext } from "./avatarMedia"
 import { createReceiverStats } from "./receiverStats"
 import { createChannelBindingUI } from '../voice/channelBindingUI'
-import { createPlayerErrorBadge, voiceNoticeMessage } from './serviceUnavailableBadge'
-import { createSnapshotObservation, type VoiceSessionSnapshot } from '../voice/sessionSnapshot'
 
 /**
  * A DH2D connection whose voice-protocol traffic is carried by the voice
@@ -32,15 +33,10 @@ import { createSnapshotObservation, type VoiceSessionSnapshot } from '../voice/s
 export type VoiceClientConnection = DH2DConnection & {
   /** The voice protocol adapter owning this connection's session identity. */
   readonly voice: VoiceMessageAdapter,
-  /** Observe the accepted client snapshot and its invalidation on epoch change or shutdown. */
-  readonly onSnapshot: (handler: (snapshot: VoiceSessionSnapshot | undefined) => void) => () => void,
-  /** Submit text on the negotiated connection and await client admission. */
-  readonly sendVoice?: (message: DHInputMessage) => Promise<void>,
   /** Connection failure, observed during setup and by the active session. */
   readonly failure: Promise<never>,
   /** Stops avatar playback observation. */
   readonly stopPlayback: () => void,
-  readonly resetAvatarPlayback: (signal: AbortSignal) => Promise<boolean>,
   /**
    * Fences this connection generation: detaches the client websocket
    * callbacks, stops the microphone pipeline, and clears the video source,
@@ -51,184 +47,6 @@ export type VoiceClientConnection = DH2DConnection & {
 }
 
 const MAIN_VOICE_SESSION_ID = 'avatar-channel-session'
-
-export class VoiceProtocolError extends Error {}
-
-function isFrontendToolCall(value: unknown): value is VoiceClientToolCall {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
-  const message = value as Record<string, unknown>
-  const arguments_ = message.arguments
-  return message.type === 'tool.call'
-    && typeof message.session_id === 'string' && message.session_id.length > 0
-    && typeof message.turn_id === 'string' && message.turn_id.length > 0
-    && typeof message.call_id === 'string' && message.call_id.length > 0
-    && typeof message.name === 'string' && message.name.length > 0
-    && arguments_ !== null && typeof arguments_ === 'object' && !Array.isArray(arguments_)
-}
-
-function isFrontendToolResult(value: unknown): value is VoiceClientToolResult {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
-  const result = value as Record<string, unknown>
-  if (result.ok === true) {
-    return result.result !== null && typeof result.result === 'object' && !Array.isArray(result.result)
-  }
-  if (result.ok === false) {
-    const error = result.error
-    return error !== null && typeof error === 'object' && !Array.isArray(error)
-      && typeof (error as Record<string, unknown>).code === 'string'
-      && typeof (error as Record<string, unknown>).message === 'string'
-  }
-  return false
-}
-
-function isSerializedFrontendToolResult(
-  value: unknown,
-  call: VoiceClientToolCall,
-): value is Record<string, unknown> & VoiceClientToolResult {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
-  const frame = value as Record<string, unknown>
-  return frame.type === 'tool.result'
-    && frame.session_id === call.session_id
-    && frame.turn_id === call.turn_id
-    && frame.call_id === call.call_id
-    && isFrontendToolResult(frame)
-}
-
-const FRONTEND_TOOL_FAILURE: VoiceClientToolResult = {
-  ok: false,
-  error: { code: 'frontend_tool_failed', message: 'frontend tool failed' },
-}
-
-const SAFE_FRONTEND_ERROR_MESSAGES: Record<string, readonly string[]> = {
-  invalid_arguments: ['invalid binding arguments', 'channel must be "wechat"'],
-  invalid_request: ['WeChat binding request was invalid'],
-  unknown_operation: ['WeChat binding operation is no longer available'],
-  binding_unavailable: ['WeChat binding service unavailable'],
-  frontend_tool_failed: ['frontend tool failed'],
-}
-
-function sanitizeFrontendToolResult(value: unknown): VoiceClientToolResult {
-  if (!isFrontendToolResult(value)) return FRONTEND_TOOL_FAILURE
-  if (value.ok) return { ok: true, result: value.result }
-
-  const code = value.error.code
-  const messages = SAFE_FRONTEND_ERROR_MESSAGES[code]
-  if (!messages) return FRONTEND_TOOL_FAILURE
-  const message = messages.includes(value.error.message) ? value.error.message : messages[0]
-  return { ok: false, error: { code, message } }
-}
-
-function validateVoiceSessionId(sessionId: string): void {
-  // WHATWG URL/WebSocket normalization treats even encoded dot-only IDs as
-  // path navigation. Reject exactly these IDs before any connection/retry.
-  if (sessionId === '.' || sessionId === '..') {
-    throw new Error('voice client sessionId must not be "." or ".."')
-  }
-}
-
-/**
- * Builds the frontend-to-client websocket URL: the avatar mode and selected
- * `video_id` are connection-query parameters, never protocol messages.
- */
-export function voiceClientWebSocketUrl(base: string, videoId: string, sessionId: string): string {
-  validateVoiceSessionId(sessionId)
-  const url = new URL(base)
-  if (url.protocol === 'https:') {
-    url.protocol = 'wss:'
-  } else if (url.protocol === 'http:') {
-    url.protocol = 'ws:'
-  }
-  if (!url.pathname || url.pathname === '/') {
-    url.pathname = '/ws'
-  }
-  url.pathname = `${url.pathname.replace(/\/$/, '')}/${encodeURIComponent(sessionId)}`
-  url.searchParams.set('mode', 'avatar')
-  url.searchParams.set('video_id', videoId)
-  return url.toString()
-}
-
-/**
- * Translates an SDK input message into voice client protocol frames on the
- * given open websocket.
- *
- * - `wakeup` performs the stop-then-start sequence through the adapter when a
- *   conversation is active; with `text` it instead sends `conversation.start`
-   * followed immediately by `text.input` (`conversation.start` is idempotent
- *   while already active). `sleep` stops the conversation; with `text` the
- *   stop is deferred until the accepted turn's avatar playback finished (see
- *   the adapter's pending sleep sequencing).
- * - `input.text` maps to `text.input`, except exact `/clear` (after trimming)
- *   maps to an ordered `command` frame; every `input` action — including one
- *   whose text is blank or that is rejected — retires the pending sequence
- *   before anything else. `input.bot_text` has no bot-authored equivalent
- *   on the frontend-to-client hop (the protocol's `text.input` is
- *   strictly user text and its announcement path is client-internal), so it
- *   is rejected with an explicit error instead of being silently dropped or
- *   misrouted as user text.
- * - `asr_session` retains its documented listening-control semantics through
- *   the conversation lifecycle that owns listening in the client protocol:
- *   `start` opens listening, `stop` ends it. `should_respond: false` has no
- *   client-protocol equivalent (ASR finals in an active conversation always
- *   generate a response) and is rejected with an explicit error.
- * - `config` and `ping` have no client-protocol equivalent and are ignored.
- */
-export async function sendVoiceClientMessage(
-  ws: WebSocket,
-  adapter: VoiceMessageAdapter,
-  message: DHInputMessage,
-  sendFrame: (frame: VoiceClientFrame) => void | Promise<void> = frame => ws.send(JSON.stringify(frame)),
-): Promise<void> {
-  const startsWork = message.type === 'input' || message.type === 'wakeup'
-    || (message.type === 'sleep' && !!message.text?.trim())
-    || (message.type === 'asr_session' && message.command === 'start')
-  if (adapter.serviceNegotiated?.() && adapter.serviceState?.()?.status !== 'ready' && startsWork) {
-    throw new Error('Service unavailable; request was not accepted.')
-  }
-  let frames: VoiceClientFrame[] = []
-  switch (message.type) {
-    case 'wakeup':
-      frames = adapter.wakeup(message.text)
-      break
-    case 'sleep':
-      frames = adapter.sleep(message.text)
-      break
-    case 'input': {
-      const botText = typeof message.bot_text === 'string' ? message.bot_text.trim() : ''
-      // Only an accepted clear command preserves prior input acknowledgment.
-      // Ordinary, blank, and rejected bot_text inputs retain their existing
-      // pending-sequence invalidation behavior.
-      if (botText || message.text?.trim() !== '/clear') {
-        adapter.invalidatePendingSequence()
-      }
-      if (botText) {
-        throw new Error(
-          'voice client mode cannot send input bot_text: the client protocol has no bot-authored text input; use text instead or the legacy direct-DH2D mode',
-        )
-      }
-      if (message.text && message.text.trim()) {
-        frames = [adapter.textInput(message.text)]
-      }
-      break
-    }
-    case 'asr_session': {
-      if (message.command !== 'start' && message.command !== 'stop') {
-        throw new Error(
-          `voice client mode cannot map asr_session command ${JSON.stringify(message.command)}: expected 'start' or 'stop'`,
-        )
-      }
-      if (message.should_respond === false) {
-        throw new Error(
-          'voice client mode cannot map asr_session should_respond=false: ASR finals in an active conversation always generate a response',
-        )
-      }
-      frames = adapter.asrSession(message.command)
-      break
-    }
-    default:
-      break
-  }
-  await Promise.all(frames.map(sendFrame))
-}
 
 async function connectOnce(
   time: number,
@@ -247,53 +65,11 @@ async function connectOnce(
   innerAbortable.onabort(() => {
     running = false
   })
-  let remoteVideoTrack: MediaStreamTrack | undefined, remoteAudioTrack: MediaStreamTrack | undefined
-  let attachedPair: { video: MediaStreamTrack, audio: MediaStreamTrack } | undefined
-  let rawStream: MediaStream | undefined, ownedStream: MediaStream | undefined
-  let trackStripeSource: AvatarTrackStripeSource | undefined
-  let recoveredToRaw = false
-  let pipelineGeneration = 0, attachmentGeneration = 0
-  const retiredPipelines = new Set<Promise<void>>()
-  let frameRequester: AvatarFrameRequester | null = null
+  let ownedStream: MediaStream | undefined
   const ownsVideo = () => ownedStream !== undefined && elements.video.srcObject === ownedStream
   let videoVisible = false
-  let avatarReset: Promise<boolean> | undefined
-  const resetAvatarPlayback = (signal: AbortSignal) => {
-    if (signal.aborted) return Promise.resolve(false)
-    if (avatarReset) return avatarReset
-    const video = elements.video
-    const stream = ownedStream
-    let resetGeneration = attachmentGeneration
-    const current = () => !signal.aborted && running && !disposed && videoVisible && ownedStream === stream
-      && attachmentGeneration === resetGeneration && ownsVideo()
-    avatarReset = Promise.resolve().then(async () => {
-      if (!stream || !current() || video.ended || !stream.getVideoTracks().some(track => track.readyState === 'live')
-          || !stream.getAudioTracks().some(track => track.readyState === 'live')) return false
-      try {
-        // Reset Chromium's player and audio output while preserving the pipeline and turn tracker.
-        resetGeneration = ++attachmentGeneration
-        avatarPlayback?.notifyVideoReset()
-        video.srcObject = null
-        try { video.load() } finally {
-          if (running && !disposed && attachmentGeneration === resetGeneration && video.srcObject === null) {
-            resetGeneration = ++attachmentGeneration
-            video.srcObject = stream
-          }
-        }
-        if (!current()) return false
-        await video.play()
-        return current()
-      } catch (error) {
-        if (!current()) return false
-        throw error
-      }
-    }).finally(() => { avatarReset = undefined })
-    return avatarReset
-  }
   const sessionId = voiceConfig.sessionId!
-  const interactionUrl = new URL(voiceClientWebSocketUrl(voiceConfig.interaction_endpoint, config.videoId, sessionId))
-  interactionUrl.searchParams.set('service_snapshot', 'v1')
-  const ws = new WebSocket(interactionUrl.toString())
+  const ws = new WebSocket(voiceClientWebSocketUrl(voiceConfig.interaction_endpoint, config.videoId, sessionId))
   innerAbortable.onabort(() => {
     ws.close()
   })
@@ -302,7 +78,6 @@ async function connectOnce(
     pc.close()
   })
   const evt = events<DHConnectionEvents>()
-  const snapshots = createSnapshotObservation()
   const subscribeEvent = evt.on
   evt.on = (event, handler) => {
     const unsubscribe = subscribeEvent(event, handler)
@@ -315,56 +90,9 @@ async function connectOnce(
   const acceptedOutputTurns = new Set<string>()
   const pendingOutputStops = new Set<string>()
   const reportedOutputTurns = new Set<string>()
-  const outputGeneration = new Map<string, number>()
   const receiverStats = createReceiverStats({ pc, logger: attemptLogger })
   let disposed = false
   let protocolConfirmed = false
-  let acknowledgedEpoch: string | undefined
-  let acknowledgedGeneration = -1
-  const pendingText = new Map<string, { resolve: () => void, reject: (error: Error) => void }>()
-  const rejectPendingText = (error: Error) => {
-    for (const pending of pendingText.values()) pending.reject(error)
-    pendingText.clear()
-  }
-  const sendVoice = (message: DHInputMessage) => sendVoiceClientMessage(ws, adapter, message, frame => {
-    if (!adapter.serviceNegotiated() || frame.type !== 'text.input') {
-      ws.send(JSON.stringify(frame))
-      return
-    }
-    return new Promise<void>((resolve, reject) => {
-      pendingText.set(frame.request_id, { resolve, reject })
-      try { ws.send(JSON.stringify(frame)) }
-      catch (error) { pendingText.delete(frame.request_id); reject(error) }
-    })
-  })
-  let voiceBadge: HTMLElement | undefined
-  let voiceNotice: string | undefined
-  const showVoiceNotice = elements.showVoiceNotice?.bind(elements)
-  const renderVoiceNotice = (message?: string) => {
-    try { showVoiceNotice?.(message) } catch { /* Presentation must not interrupt connection handling. */ }
-  }
-  const refreshVoiceBadge = () => {
-    const state = adapter.serviceState()
-    const serviceError = state?.status === 'unavailable' ? state.reason : undefined
-    const snapshot = adapter.snapshot()?.state
-    const message = voiceNoticeMessage(serviceError, adapter.audioInputError(),
-      Boolean(snapshot?.audio_input.wake_hint), snapshot?.asr_error === 'provider_failure',
-      snapshot?.tts_error === 'provider_failure')
-    if (message === voiceNotice) return
-    voiceNotice = message
-    if (showVoiceNotice) {
-      renderVoiceNotice(message)
-    } else {
-      // Custom player hooks may provide only the media and its overlay host.
-      voiceBadge?.remove()
-      voiceBadge = undefined
-      const container = elements.container
-      if (message && container) {
-        voiceBadge = createPlayerErrorBadge(container.ownerDocument, message)
-        container.append(voiceBadge)
-      }
-    }
-  }
   function diagnostic(line: () => string) {
     try {
       sessionLogger.log(line())
@@ -390,10 +118,6 @@ async function connectOnce(
       outbound.push(data)
       return 'queued'
     }
-    if (adapter.serviceNegotiated() && adapter.serviceState()?.status !== 'ready') {
-      const type = typeof data === 'string' ? JSON.parse(data).type : undefined
-      if (!['audio.input.released', 'capture.ended', 'playback.ended'].includes(type)) return 'suppressed'
-    }
     ws.send(data)
     return 'sent'
   }
@@ -416,8 +140,7 @@ async function connectOnce(
   innerAbortable.onabort(inputControl.dispose)
 
   function acknowledgePlaybackEnd(turnId: string, source?: 'stripe' | 'lifecycle', nextTurnId?: string) {
-    if (reportedOutputTurns.has(turnId)
-        || (adapter.serviceNegotiated() && !acceptedOutputTurns.has(turnId))) return
+    if (reportedOutputTurns.has(turnId)) return
     reportedOutputTurns.add(turnId)
     acceptedOutputTurns.delete(turnId)
     // Point 6 is the existing receipt send boundary, independent of whether
@@ -428,9 +151,7 @@ async function connectOnce(
         + ` next=${nextTurnId ?? '-'} source=${source ?? 'stripe'}`
         + ` now=${avatarTimingNow().toFixed(3)} epoch_ms=${Date.now()}`)
     } catch { /* diagnostics must not suppress the receipt */ }
-    const ended = adapter.playbackEnded(turnId)
-    const frame = JSON.stringify(adapter.serviceNegotiated() && source === 'stripe'
-      ? { ...ended, disposition: 'played' } : ended)
+    const frame = JSON.stringify(adapter.playbackEnded(turnId))
     let disposition: 'suppressed' | 'queued' | 'sent'
     try {
       disposition = sendFrame(frame)
@@ -442,27 +163,18 @@ async function connectOnce(
   }
 
   let bindingUI: ReturnType<typeof createChannelBindingUI> | undefined
-  // Delegates lazily so binding diagnostics inherit the live session logger
-  // prefix once `dh_2d_session_ready` attaches `[s:<sessionId>]`.
-  const bindingLogger: Logger = createLogger({
-    debug: (...args) => sessionLogger.debug(...args),
-    log: (...args) => sessionLogger.log(...args),
-    warn: (...args) => sessionLogger.warn(...args),
-    error: (...args) => sessionLogger.error(...args),
-  })
   const configuredBinding = voiceConfig.wechatPluginEndpoint
     ? createChannelBindingToolHandler({
       endpoint: voiceConfig.wechatPluginEndpoint,
       onSnapshot: snapshot => bindingUI?.update(snapshot),
       onError: error => bindingUI?.error(error),
-      logger: bindingLogger,
     })
     : undefined
   const frontendToolHandler: VoiceClientToolHandler | undefined =
     voiceConfig.frontendToolHandler ?? configuredBinding?.handler
   const bindingContainer = elements.container ?? elements.video.parentElement
   if (configuredBinding && bindingContainer) {
-    bindingUI = createChannelBindingUI(bindingContainer, configuredBinding.workflow, bindingLogger)
+    bindingUI = createChannelBindingUI(bindingContainer, configuredBinding.workflow)
   }
 
   const handleFrontendToolCall = async (call: VoiceClientToolCall) => {
@@ -555,120 +267,25 @@ async function connectOnce(
     }
   }
 
-  function trackPipelineRetirement(retired: Promise<void>): void {
-    retiredPipelines.add(retired)
-    void retired.finally(() => retiredPipelines.delete(retired)).catch(() => {})
-  }
-
-  function takePipeline() {
-    const previous = trackStripeSource
-    trackStripeSource = undefined
-    if (previous) trackPipelineRetirement(previous.retired)
-    return previous
-  }
-  function recoverFromPipelineError(failedSource: AvatarTrackStripeSource, failedRawStream: MediaStream, failedPipelineGen: number, reason: string) {
-    if (!running || disposed || !ownsVideo() || failedSource !== trackStripeSource || failedRawStream !== rawStream
-        || failedPipelineGen !== pipelineGeneration || ownedStream !== failedSource.stream) return
-    takePipeline()
-    recoveredToRaw = true
-    pipelineGeneration++
-    const recoveryAttachGen = ++attachmentGeneration
-    avatarPlayback?.rebindSource(undefined)
-    if (!running || disposed || !ownsVideo() || attachmentGeneration !== recoveryAttachGen || ownedStream !== failedSource.stream) return
-    ownedStream = failedRawStream
-    const video = elements.video
-    video.srcObject = failedRawStream
-    diagnostic(() => `avatar_track_pipeline_restored reason=${reason}`)
-    const current = () => running && !disposed && ownsVideo() && attachmentGeneration === recoveryAttachGen
-    if (!current()) return
-    void (async () => {
-      try {
-        await video.play?.()
-        if (current()) diagnostic(() => `avatar_track_pipeline_play_result outcome=fulfilled ${mediaState()}`)
-      } catch (error) {
-        if (!current()) return
-        diagnostic(() => `avatar_track_pipeline_play_result outcome=rejected ${mediaState()}`)
-        rejectConnection(error instanceof Error ? error : new Error('avatar track recovery play failed'))
-      }
-    })()
-  }
-
   const videoReady = new Promise<void>((resolve, reject) => {
     innerAbortable.onabort(() => reject(new Error('connection aborted')))
     const video = elements.video
-    const playAttachedMedia = () => {
-      const playAttachmentGen = attachmentGeneration
-      const current = () => running && !disposed && ownsVideo() && attachmentGeneration === playAttachmentGen
-      if (!current()) return
-      const play = video.play()
-      // Observe the native promise without awaiting it or gating readiness.
-      void play?.then(() => {
-        if (current()) diagnostic(() => `avatar_media_play_result outcome=fulfilled ${mediaState()}`)
-      }, (error: any) => {
-        if (!current()) return
-        let reason = 'failed'
-        try {
-          const name = error?.name
-          if (name === 'NotAllowedError') reason = 'not_allowed'
-          else if (name === 'AbortError') reason = 'aborted'
-          else if (name === 'NotSupportedError') reason = 'unsupported'
-        } catch { /* never inspect or serialize the exception body */ }
-        diagnostic(() => `avatar_media_play_result outcome=rejected reason=${reason} ${mediaState()}`)
-      })
-    }
+    let videoTrack = false
+    let audioTrack = false
     const onTrack = (event: RTCTrackEvent) => {
-      if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
+      if (!running || (ownedStream !== undefined && !ownsVideo())) return
       if (event.track.kind === 'video') {
         sessionLogger.log('video track added')
-        if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
-        remoteVideoTrack = event.track
+        videoTrack = true
       } else if (event.track.kind === 'audio') {
         sessionLogger.log('audio track added')
-        if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
-        remoteAudioTrack = event.track
-      } else return
-      const videoTrack = remoteVideoTrack, audioTrack = remoteAudioTrack
-      if (!videoTrack || !audioTrack || (videoTrack.readyState !== undefined && videoTrack.readyState !== 'live')
-          || (audioTrack.readyState !== undefined && audioTrack.readyState !== 'live')) return
-      if (attachedPair?.video === videoTrack && attachedPair.audio === audioTrack) return
-
-      let reusableStream: MediaStream | undefined = event.streams?.[0]
-      if (reusableStream && typeof reusableStream.getVideoTracks === 'function' && typeof reusableStream.getAudioTracks === 'function') {
-        const vTracks = reusableStream.getVideoTracks(), aTracks = reusableStream.getAudioTracks()
-        if (vTracks.length !== 1 || vTracks[0] !== videoTrack || aTracks.length !== 1 || aTracks[0] !== audioTrack) reusableStream = undefined
+        audioTrack = true
       }
-      const nextRawStream = reusableStream ?? new MediaStream([videoTrack, audioTrack])
-      const myPipelineGen = ++pipelineGeneration
-      attachmentGeneration++
-      takePipeline()?.dispose()
-      recoveredToRaw = false
-      const nextFrameRequester = hooks.dh2d.createAvatarFrameRequester(video)
-      if (!running || disposed || (ownedStream !== undefined && !ownsVideo()) || pipelineGeneration !== myPipelineGen) return
-      frameRequester = nextFrameRequester
-      if (frameRequester) {
-        let created: AvatarTrackStripeSource | null = null
-        created = hooks.dh2d.createAvatarStripeTrackPipeline({
-          rawStream: nextRawStream, videoTrack, audioTrack, logger: sessionLogger,
-          onPipelineError: reason => {
-            if (created) recoverFromPipelineError(created, nextRawStream, myPipelineGen, reason)
-          },
-        })
-        if (!running || disposed || (ownedStream !== undefined && !ownsVideo()) || pipelineGeneration !== myPipelineGen) {
-          if (created) {
-            trackPipelineRetirement(created.retired)
-            created.dispose()
-          }
-          return
-        }
-        trackStripeSource = created ?? undefined
+      if (videoTrack && audioTrack) {
+        ownedStream = event.streams[0]
+        video.srcObject = ownedStream
+        sessionLogger.log('video source ready')
       }
-      attachedPair = { video: videoTrack, audio: audioTrack }
-      rawStream = nextRawStream
-      ownedStream = trackStripeSource?.stream ?? nextRawStream
-      video.srcObject = ownedStream
-      avatarPlayback?.rebindSource(trackStripeSource)
-      sessionLogger.log('video source ready')
-      if (videoVisible) playAttachedMedia()
     }
     pc.addEventListener('track', onTrack)
     innerAbortable.onabort(() => pc.removeEventListener('track', onTrack))
@@ -678,7 +295,22 @@ async function connectOnce(
       videoVisible = true
       const cover = elements.cover
       sessionLogger.log('video canplay')
-      playAttachedMedia()
+      const play = video.play()
+      // Observe the native promise without awaiting it or gating readiness.
+      void play?.then(() => {
+        if (!running || disposed || !ownsVideo()) return
+        diagnostic(() => `avatar_media_play_result outcome=fulfilled ${mediaState()}`)
+      }, (error: any) => {
+        if (!running || disposed || !ownsVideo()) return
+        let reason = 'failed'
+        try {
+          const name = error?.name
+          if (name === 'NotAllowedError') reason = 'not_allowed'
+          else if (name === 'AbortError') reason = 'aborted'
+          else if (name === 'NotSupportedError') reason = 'unsupported'
+        } catch { /* never inspect or serialize the exception body */ }
+        diagnostic(() => `avatar_media_play_result outcome=rejected reason=${reason} ${mediaState()}`)
+      })
       if (cover != null && cover.style.opacity != '0') {
         const timer = setTimeout(() => {
           if (!running || !ownsVideo()) return
@@ -781,31 +413,10 @@ async function connectOnce(
           failProtocol(`expected connected session ${sessionId} with protocol version ${PROTOCOL_VERSION}; received ${String(message.protocol_version)}`)
           return
         }
-        const offeredService = 'service_snapshot' in message || 'state_epoch' in message
-        const negotiated = message.service_snapshot === 'v1'
-          && typeof message.state_epoch === 'string' && !!message.state_epoch
-          && Number.isSafeInteger(message.generation) && message.generation >= 0
-        if (offeredService && !negotiated) {
-          failProtocol('malformed service snapshot acknowledgement')
-          return
-        }
-        if (acknowledgedEpoch) {
-          // An old or duplicate acknowledgement must not re-key the projection,
-          // reset input control, or acknowledge pending text on another execution.
-          if (!negotiated || message.generation <= acknowledgedGeneration || message.state_epoch === acknowledgedEpoch) return
-        }
         protocolConfirmed = true
         inputControl.synchronize()
-        if (negotiated) {
-          rejectPendingText(new Error('Text acceptance unknown: voice service execution changed.'))
-          acknowledgedEpoch = message.state_epoch
-          acknowledgedGeneration = message.generation
-        }
         adapter.ingest(message)
-        refreshVoiceBadge()
-        snapshots.publish(adapter.snapshot())
-        const early = outbound.splice(0)
-        if (!adapter.serviceNegotiated()) for (const data of early) ws.send(data)
+        for (const data of outbound.splice(0)) ws.send(data)
         acknowledgeProtocol()
         return
       }
@@ -813,48 +424,11 @@ async function connectOnce(
         failProtocol('expected versioned session.state acknowledgement')
         return
       }
-      if (message.type === 'session.snapshot') {
-        const changes = adapter.ingest(message)
-        if (changes.length) {
-          refreshVoiceBadge()
-          snapshots.publish(adapter.snapshot())
-        }
-        for (const change of changes) evt.emit('message', change)
-        return
-      }
-      if (message.session_id === adapter.sessionId && typeof message.request_id === 'string'
-          && ((message.type === 'text.accepted' && typeof message.turn_id === 'string') || message.type === 'error')) {
-        const pending = pendingText.get(message.request_id)
-        if (pending) {
-          pendingText.delete(message.request_id)
-          if (message.type === 'text.accepted') pending.resolve()
-          else pending.reject(new Error(typeof message.message === 'string' ? message.message : 'Voice text was refused.'))
-        }
-      }
       if (message.type === 'audio.output.start' && message.session_id === adapter.sessionId
-          && typeof message.turn_id === 'string' && message.turn_id) {
-        const turn = message.turn_id
-        if (adapter.serviceNegotiated() && !acceptedOutputTurns.has(turn)
-            && outputGeneration.get(turn) !== acknowledgedGeneration) {
-          // Only a newly admitted output on the current execution can re-arm
-          // a settled short ID. Repeated segments and pixels alone cannot.
-          outputGeneration.set(turn, acknowledgedGeneration)
-          reportedOutputTurns.delete(turn)
-          avatarPlayback?.readmitOutput(turn)
-        }
-        if (!reportedOutputTurns.has(turn)) acceptedOutputTurns.add(turn)
+          && typeof message.turn_id === 'string' && message.turn_id && !reportedOutputTurns.has(message.turn_id)) {
+        acceptedOutputTurns.add(message.turn_id)
       }
       if (message.type === 'playback.stop') {
-        if ('disposition' in message) {
-          if (!adapter.serviceNegotiated() || message.disposition !== 'retire'
-              || message.session_id !== adapter.sessionId || typeof message.turn_id !== 'string') return
-          const turn = message.turn_id
-          reportedOutputTurns.add(turn)
-          acceptedOutputTurns.delete(turn)
-          pendingOutputStops.delete(turn)
-          avatarPlayback?.notifyMediaEnded(turn, true) // Retire tracker; expected receipt is fenced above.
-          return
-        }
         // Explicit playback lifecycle end: the A-to-idle boundary. DH2D idle
         // frames are undecodable, so the boundary comes from this
         // protocol-safe signal and is never inferred from invalid stripes.
@@ -899,42 +473,26 @@ async function connectOnce(
   const dispose = () => {
     if (retirement) return retirement
     disposed = true
-    rejectPendingText(new Error('Voice connection closed before text acceptance.'))
     // Fence input immediately, but retain its asynchronous acquisition/stop
     // retirement alongside signalling work. Abort callbacks cannot await it;
     // attempt failure and normal disconnect both join this same result.
     const inputRetirement = inputControl.dispose()
-    const retiringPipeline = takePipeline()
     retirement = Promise.allSettled([avatarReady, videoReady, handshakeReady, protocolReady, ...offers, inputRetirement]).then(results => {
-      const checkInputRetirement = (): void => {
-        const inputResult = results[results.length - 1]
-        if (inputResult.status === 'rejected') throw inputResult.reason
-      }
-      // A factory on the current stack can return a source after disposal starts.
-      if (retiredPipelines.size > 0) return Promise.allSettled(retiredPipelines).then(checkInputRetirement)
-      checkInputRetirement()
+      const inputResult = results[results.length - 1]
+      if (inputResult.status === 'rejected') throw inputResult.reason
     })
     void retirement.catch(() => {})
     if (ownsVideo() && videoVisible) drawCover(attemptLogger, elements)
     running = false
     configuredBinding?.workflow.dispose()
     bindingUI?.dispose()
-    if (voiceNotice) renderVoiceNotice()
-    voiceBadge?.remove()
-    voiceBadge = undefined
     receiverStats.stop()
     avatarPlayback?.stop()
-    retiringPipeline?.dispose()
     ws.onopen = null
     ws.onclose = null
     ws.onmessage = null
-    if (ownsVideo()) {
-      attachmentGeneration++
-      elements.video.srcObject = null
-    }
+    if (ownsVideo()) elements.video.srcObject = null
     innerAbortable.abort()
-    snapshots.publish(undefined)
-    snapshots.unsubscribe()
     return retirement
   }
   innerAbortable.onabort(dispose)
@@ -961,13 +519,13 @@ async function connectOnce(
     throw error
   }
   receiverStats.request({ performanceOriginMs: typeof performance !== 'undefined' ? performance.timeOrigin : null })
+  const frameRequester = hooks.dh2d.createAvatarFrameRequester(elements.video)
   if (frameRequester) {
     const playback = createAvatarPlayback({
       logger: sessionLogger,
       requestFrame: frameRequester,
       sampleFrame: hooks.dh2d.createAvatarFrameSampler(elements.video),
       createReadback: () => hooks.dh2d.createAvatarStripeReadback<AvatarFrameContext>(elements.video),
-      trackStripeSource, trackProcessorRecovered: recoveredToRaw, ownsVideo,
       onPlaybackEnded: acknowledgePlaybackEnd,
       onTurnObserved: turnId => {
         adapter.observeAvatarTurn(turnId)
@@ -991,14 +549,12 @@ async function connectOnce(
     }
     return {
       ...connectionBase(ws, pc, canonicalSessionId, adapter, stopPlayback, dispose, failure),
-      sendVoice, resetAvatarPlayback, onSnapshot: snapshots.subscribe,
       ...(({ on, off }) => ({ on, off }))(evt),
     }
   }
   sessionLogger.warn('requestVideoFrameCallback unavailable; avatar turn decoding disabled')
   return {
     ...connectionBase(ws, pc, canonicalSessionId, adapter, () => receiverStats.stop(), dispose, failure),
-    sendVoice, resetAvatarPlayback, onSnapshot: snapshots.subscribe,
     ...(({ on, off }) => ({ on, off }))(evt),
   }
 }
@@ -1011,7 +567,7 @@ function connectionBase(
   stopPlayback: () => void,
   dispose: () => void | Promise<void>,
   failure: Promise<never>,
-): Diff<VoiceClientConnection, { on: unknown, off: unknown, onSnapshot: unknown, resetAvatarPlayback: unknown }> {
+): Diff<VoiceClientConnection, { on: unknown, off: unknown }> {
   return {
     get ws() { return ws },
     get pc() { return pc },
