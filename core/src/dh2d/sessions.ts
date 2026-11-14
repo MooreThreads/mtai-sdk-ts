@@ -1,329 +1,119 @@
-import { abortable, withChild } from "../abortable"
-import { isLoggedIn } from "../auth"
-import { box } from "../box"
-import { events } from "../events"
-import { hooks } from "../hooks"
-import { Abortable, Box, DHInputMessage, DHOutputMessage } from "../types"
-import { DH2DConnection, DH2DSession, DH2DSessionEvents, DH2DSessionEventTypes, DH2DSessionStatus } from "./types"
-import { DH2DSessionConfig, DH2DPlayerElements } from "./types"
-import { sendVoiceClientMessage, VoiceClientConnection, VoiceProtocolError } from "./voiceConnections"
-import { createSnapshotObservation, type VoiceSessionSnapshot } from '../voice/sessionSnapshot'
+import { abortable, withChild } from '../abortable'
+import { events } from '../events'
+import { hooks } from '../hooks'
+import type { DHInputMessage, DHOutputMessage } from '../types'
+import type { AvatarStatus } from '../voice/avatarMediaHost'
+import { createConversationBinding } from '../voice/conversationBinding'
+import { avatarBridge } from '../voice/avatarBridge'
+import { connectVoiceClient, VoiceProtocolError, type VoiceClientConnection } from './voiceConnections'
+import type { DH2DSession, DH2DSessionConfig, DH2DSessionEvents } from './types'
 
-
-/**
- * Creates a DH2D session that manages the connection to a DH2D server.
- * 
- * @param parent - The HTML element that will contain the session's player
- * @param config - Optional configuration for the DH2D session
- * @returns A DH2D session object with methods to interact with the server
- * 
- * @example
- * ```typescript
- * const container = document.getElementById('dh2d-container');
- * const session = createDH2DSession(container, {
- *   sessionId: 'optional-existing-session-id'
- * });
- * 
- * // Listen for status changes
- * session.on('statuschange', (status) => {
- *   console.log(`Session status: ${status}`);
- * });
- * 
- * // Send a message to the server
- * session.send({
- *   type: 'input',
- *   text: 'Hello, DH2D!'
- * });
- * 
- * // Disconnect when done
- * await session.close();
- * ```
- */
-
+/** Compatible conversation facade. Its QR container outlives presentation;
+ * no video/RTC player is constructed and remount never owns the conversation. */
 export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfig): DH2DSession {
-    const rootLogger = hooks.logger.push((_, ...args) => _('[dh2d]', ...args))
-    let realConfig = hooks.dh2d.defaultConfig(config)
-    let status: typeof DH2DSessionStatus[number] = "pending"
-    const rootAbortable = abortable()
-    let aborted = false
-    rootAbortable.onabort(() => {
-        aborted = true
-    })
-    const evt = events<DH2DSessionEvents>()
-    let latestVoiceStatus: DHOutputMessage | undefined
-    const snapshots = createSnapshotObservation()
-    const on: typeof evt.on = (event, handler) => {
-        if (event === 'snapshot') return snapshots.subscribe(handler as (value: VoiceSessionSnapshot | undefined) => void)
-        const unsubscribe = evt.on(event, handler)
-        if (event === 'message' && latestVoiceStatus && !closed && status === 'connected') {
-            (handler as (_: DHOutputMessage) => void)({ ...latestVoiceStatus })
-        }
-        return unsubscribe
-    }
-    const off = <K extends keyof DH2DSessionEvents>(event: K, handler?: (_: DH2DSessionEvents[K]) => void) => {
-        if (event === 'snapshot') snapshots.unsubscribe(handler as ((value: VoiceSessionSnapshot | undefined) => void) | undefined)
-        else if (handler) evt.off(event, handler)
-        else evt.off(event)
-    }
-    const messageBuffer: { message: DHInputMessage, resolve?: () => void, reject?: (error: Error) => void }[] = []
-    const rejectBuffered = (error: Error) => {
-        for (const entry of messageBuffer.splice(0)) entry.reject?.(error)
-    }
-    const enqueueMessage = async (message: DHInputMessage) => {
-        if (realConfig.voiceClient != null) {
-            if (message.type === 'config' || message.type === 'ping') return
-            // Wait for negotiation before deciding whether legacy replay is allowed.
-            // Never report acceptance for an intent that may have to be refused.
-            if (aborted) throw new Error('Voice connection closed before submission.')
-            return new Promise<void>((resolve, reject) => messageBuffer.push({ message, resolve, reject }))
-        }
-        messageBuffer.push({ message })
-        rootLogger.log(`connection not established, message is enqueued and will be sent ASAP: ${JSON.stringify(message)}`)
-    }
-    const notConnected = () => {
-        throw new Error("Trying to send message after session is closed")
-    }
-    const drainMessage = (connection: DH2DConnection) => {
-        const voice = (connection as Partial<VoiceClientConnection>).voice
-        if (voice?.serviceNegotiated?.()) {
-            rejectBuffered(new Error('Voice text or control was not submitted before readiness.'))
-            return
-        }
-        for (const { message, resolve, reject } of messageBuffer.splice(0)) {
-            void sendMessageOn(connection, message).then(resolve, reject ?? (error => rootLogger.error(error)))
-        }
-    }
-    const sendMessage = async (ws: WebSocket, message: DHInputMessage) => {
-        ws.send(JSON.stringify(message))
-    }
-    // In voice-client mode SDK input messages are translated into the client
-    // voice protocol; the legacy DH2D JSON protocol is used otherwise.
-    const sendMessageOn = async (connection: DH2DConnection, message: DHInputMessage) => {
-        const { voice, sendVoice } = connection as Partial<VoiceClientConnection>
-        if (sendVoice) {
-            await sendVoice(message)
-        } else if (voice) {
-            await sendVoiceClientMessage(connection.ws, voice, message)
-        } else {
-            await sendMessage(connection.ws, message)
-        }
-    }
-    let send: (message: DHInputMessage) => Promise<void> = enqueueMessage
-    let configMsg: (DHInputMessage & { type: 'config' }) | undefined = undefined
-    let sendConfig = async (message: DHInputMessage & { type: 'config' }) => {
-        if (realConfig.voiceClient != null) return
-        configMsg = message
-        await send(message)
-    }
-
-    let closed = false
-    const player = hooks.dh2d.getOrCreatePlayer(parent)
-    let avatarOwner: { connection: Partial<VoiceClientConnection>, lifetime: AbortController } | undefined
-    const session: DH2DSession = {
-        get sessionId() { return realConfig.sessionId },
-        get videoId() { return realConfig.videoId },
-        get status() { return status },
-        get snapshot() { return snapshots.value },
-        get send() { return send },
-        get config() { return sendConfig },
-        resetAvatarPlayback: async () => {
-            if (closed || aborted || status !== 'connected') return false
-            const owner = avatarOwner
-            if (!owner) return false
-            const signal = owner.lifetime.signal
-            const current = () => !signal.aborted && avatarOwner === owner && status === 'connected'
-            let retire!: () => void
-            const retirement = new Promise<false>(resolve => {
-                retire = () => resolve(false)
-                signal.addEventListener('abort', retire, { once: true })
-            })
-            try {
-                // Retirement must not wait for Chromium's native play promise.
-                return await Promise.race([retirement, owner.connection.resetAvatarPlayback?.(signal)]) === true && current()
-            } catch (error) {
-                if (!current()) return false
-                throw error
-            } finally {
-                signal.removeEventListener('abort', retire)
-            }
-        },
-        close: async () => {
-            if (closed) {
-                return
-            }
-            closed = true
-            avatarOwner?.lifetime.abort()
-            snapshots.publish(undefined)
-            rejectBuffered(new Error('Voice connection closed before submission.'))
-            rootAbortable.abort()
-            player.dispose?.()
-            try {
-                await Promise.race([completed, new Promise(r => setTimeout(r, 3000))])
-            } catch (e: any) {
-                rootLogger.error(e)
-                if (e.message === 'connection aborted') {
-                    return
-                }
-                evt.emit("statuschange", "failed")
-                throw e
-            }
-        },
-        on,
-        off,
-    }
-
-    evt.on("statuschange", _ => {
-        if (_ === "failed" || _ === "closed") {
-            for (const ev of DH2DSessionEventTypes) {
-                off(ev)
-            }
-        }
-    })
-
-    function onMessage(message: DHOutputMessage) {
-        if (closed || aborted) return
-        if (message.type === "session_ended") {
-            // close already logs failures; only explicit callers receive its
-            // rejection. Server events have no caller to observe that promise.
-            void session.close().catch(() => {})
-        } else {
-            if (realConfig.voiceClient != null && message.type === 'status_change') latestVoiceStatus = { ...message }
-            evt.emit("message", message)
-        }
-    }
-
-    const completed = (async () => {
-        let sessionLogger = rootLogger
-        function emitStatus(_status: typeof DH2DSessionStatus[number]) {
-            sessionLogger.log(`status changing from ${status} to ${_status}`)
-            status = _status
-            if (_status !== 'connected') {
-                latestVoiceStatus = undefined
-                snapshots.publish(undefined)
-            }
-            evt.emit("statuschange", _status)
-        }
-        await withChild(rootAbortable, _ => hooks.dh2d.beforeConnectingSession(session, _))
-        if (aborted) {
-            emitStatus("closed")
-            send = notConnected
-            return
-        }
-        // Voice-client mode authenticates and allocates the DH2D session
-        // through the local voice client. The legacy DH2D /logged_in gate is
-        // not part of that path and is absent from the voice-enabled server.
-        if (realConfig.voiceClient == null && !await isLoggedIn()) {
-            rootLogger.error("unauthorized")
-            emitStatus("failed")
-            send = notConnected
-            return
-        }
-        const voiceClientMode = realConfig.voiceClient != null
-        const connectHook = voiceClientMode ? hooks.dh2d.connectVoiceClient : hooks.dh2d.connect
-        const disconnectHook: (logger: ReturnType<typeof hooks.logger.push>, connection: DH2DConnection, elements: DH2DPlayerElements, abortable: Abortable) => Promise<void> =
-            voiceClientMode
-                ? (logger, connection, elements, abortable) => hooks.dh2d.disconnectVoiceClient(logger, connection, elements, abortable)
-                : hooks.dh2d.disconnect
-        let connection!: DH2DConnection
-        let terminalStatus: 'closed' | 'failed' = 'closed'
-        let ownsConnection = false
-        let unsubscribeSnapshot: (() => void) | undefined
-        const observeSnapshot = (owner: DH2DConnection) => {
-            if (!voiceClientMode) return
-            const voiceConnection = owner as Partial<VoiceClientConnection>
-            avatarOwner = { connection: voiceConnection, lifetime: new AbortController() }
-            unsubscribeSnapshot = voiceConnection.onSnapshot?.(value => {
-                if (!aborted && !closed && ownsConnection && connection === owner) snapshots.publish(value)
-            })
-        }
-        const disconnectOwned = async () => {
-            if (!ownsConnection) return
-            ownsConnection = false
-            avatarOwner?.lifetime.abort()
-            avatarOwner = undefined
-            unsubscribeSnapshot?.()
-            unsubscribeSnapshot = undefined
-            await disconnectHook(sessionLogger, connection, player, abortable())
-        }
+  const resolved = hooks.dh2d.defaultConfig(config)
+  if (!resolved.voiceClient) throw new Error('voiceClient configuration is required; SDK RTC transport was removed')
+  const logger = hooks.logger.push((_, ...args) => _('[dh2d]', ...args))
+  const scope = abortable(), evt = events<DH2DSessionEvents>()
+  const container = document.createElement('div'); container.id = 'mt_dh2d_container'
+  container.style.cssText = 'width:100%;height:100%;position:relative'; parent.appendChild(container)
+  const binding = resolved.voiceClient.wechatPluginEndpoint
+    ? createConversationBinding(resolved.voiceClient.wechatPluginEndpoint, container) : undefined
+  let closed = false, terminated = false, connection: VoiceClientConnection | undefined, retirement: Promise<void> | undefined
+  let status: DH2DSession['status'] = 'pending', mediaStatus: AvatarStatus = 'loading'
+  let latestVoiceStatus: DHOutputMessage | undefined
+  const buffered: DHInputMessage[] = []
+  let selectedId = resolved.sessionId
+  const setStatus = (next: DH2DSession['status']) => { status = next; if (next !== 'connected') latestVoiceStatus = undefined; evt.emit('statuschange', next) }
+  const setMedia = (next: AvatarStatus) => { if (mediaStatus === next) return; mediaStatus = next; evt.emit('mediaStatus', next) }
+  const on: typeof evt.on = (event, handler) => {
+    const off = evt.on(event, handler)
+    if (event === 'mediaStatus') (handler as (status: AvatarStatus) => void)(mediaStatus)
+    if (event === 'message' && status === 'connected' && latestVoiceStatus) (handler as (value: DHOutputMessage) => void)({ ...latestVoiceStatus })
+    return off
+  }
+  const session: DH2DSession = {
+    get sessionId() { return selectedId }, get videoId() { return resolved.videoId }, get status() { return status },
+    get mediaStatus() { return mediaStatus },
+    async send(message) {
+      if (closed || terminated) throw new Error('Trying to send message after session is closed')
+      if (message.type === 'config') return // unchanged voice configuration behavior
+      if (status === 'connected' && connection) await connection.send(message)
+      else buffered.push(message)
+    },
+    async config() { /* unchanged voice configuration has no wire equivalent */ },
+    on, off: evt.off,
+    attachMedia() { return connection?.attachMedia() ?? Promise.resolve() },
+    detachMedia() { return connection?.detachMedia() ?? Promise.resolve() },
+    mountAvatar(selector) { avatarBridge().mount(selector, resolved.videoId) },
+    unmountAvatar() { avatarBridge().unmount() },
+    close() {
+      if (retirement) return retirement
+      closed = true; scope.abort()
+      const closing = connection?.close()
+      if (closing) void closing.catch(() => {})
+      retirement = (async () => {
+        try { await Promise.race([completed, new Promise(resolve => setTimeout(resolve, 3000))]) }
+        catch (error: any) { if (error.message !== 'connection aborted') { setStatus('failed'); throw error } }
+      })()
+      return retirement
+    },
+  }
+  function observe(current: VoiceClientConnection) {
+    const off = [current.on('mediaStatus', setMedia), current.on('audio', value => { if (value instanceof ArrayBuffer || (typeof Blob !== 'undefined' && value instanceof Blob)) evt.emit('audio', value) }), current.on('message', message => {
+      if (message.type === 'session_ended') { void session.close().catch(() => {}); return }
+      if (message.type === 'status_change') latestVoiceStatus = { ...message }
+      evt.emit('message', message)
+    })]
+    return () => off.forEach(unsubscribe => unsubscribe())
+  }
+  const completed = (async () => {
+    try {
+      await withChild(scope, child => hooks.dh2d.beforeConnectingSession(session, child))
+      while (!closed) {
+        let unobserve = () => {}
+        const current = await withChild(scope, child => connectVoiceClient(logger, { container }, resolved, child, attempt => {
+          connection = attempt
+          unobserve = observe(attempt)
+          return unobserve
+        }, binding))
+        selectedId = current.sessionId
         try {
-            connection = await withChild(rootAbortable, (_) => connectHook(rootLogger, player, realConfig, _))
-            ownsConnection = true
-            if (aborted) {
-                emitStatus("closed")
-                send = notConnected
-                return
-            }
-            realConfig.sessionId = connection.sessionId
-            sessionLogger = rootLogger.push((_, ...args) => _(`[s:${connection.sessionId}]`, ...args))
-            send = _ => sendMessageOn(connection, _)
-            drainMessage(connection)
-            observeSnapshot(connection)
-            connection.on("message", onMessage)
-            connection.on("audio", _ => evt.emit("audio", _))
-            if (configMsg) {
-                await send(configMsg)
-            }
-            if (aborted) {
-                emitStatus("closed")
-                send = notConnected
-                await disconnectOwned()
-                return
-            }
-            emitStatus("connected")
-            while (!aborted) {
-                await withChild(rootAbortable, child => {
-                    const transport = hooks.dh2d.untilFailed(sessionLogger, connection, player, realConfig, child)
-                    const failure = (connection as Partial<VoiceClientConnection>).failure
-                    // A protocol rejection must not wait for a peer's close reply.
-                    // Throwing here also aborts the losing transport observer.
-                    return failure ? Promise.race([transport, failure.catch(error => {
-                        if (error instanceof VoiceProtocolError) throw error
-                        // Ordinary connection failure retains the reconnect path.
-                    })]) : transport
-                })
-                emitStatus("reconnecting")
-                send = enqueueMessage
-                await disconnectOwned()
-                if (aborted) {
-                    emitStatus("closed")
-                    send = notConnected
-                    return
-                }
-                if (realConfig.voiceClient == null && !await isLoggedIn()) {
-                    rootLogger.error("unauthorized")
-                    emitStatus("failed")
-                    send = notConnected
-                    return
-                }
-                connection = await withChild(rootAbortable, _ => connectHook(rootLogger, player, realConfig, _))
-                ownsConnection = true
-                realConfig.sessionId = connection.sessionId
-                sessionLogger = rootLogger.push((_, ...args) => _(`[s:${connection.sessionId}]`, ...args))
-                observeSnapshot(connection)
-                connection.on("message", onMessage)
-                connection.on("audio", _ => evt.emit("audio", _))
-                emitStatus("connected")
-                send = async _ => sendMessageOn(connection, _)
-                if (configMsg) {
-                    await send(configMsg)
-                }
-                drainMessage(connection)
-            }
-        } catch (error) {
-            if (!(error instanceof VoiceProtocolError)) throw error
-            terminalStatus = 'failed'
-        } finally {
-            send = notConnected
-            emitStatus(terminalStatus)
-            await disconnectOwned()
-        }
-    })().finally(() => {
-        rejectBuffered(new Error('Voice connection closed before submission.'))
-        return hooks.dh2d.afterClosingSession(session)
-    })
-    // The operation can fail before a caller closes the session. Observe it
-    // without changing the rejection seen by close's existing wait.
-    void completed.catch(() => {})
+          if (closed) return
+          setStatus('connected')
+          for (const message of buffered.splice(0)) await current.send(message)
+          await withChild(scope, child => untilFailed(current, resolved.reconnectInterval, child))
+          // Ordinary reconnect must buffer controls before joining the retired
+          // owner. Terminal protocol errors throw past this transition.
+          if (!closed) { setStatus('reconnecting'); setMedia('loading') }
+        } finally { unobserve(); await current.close(); if (connection === current) connection = undefined }
+      }
+    } catch (error: any) {
+      if (!closed) { setStatus('failed'); if (!(error instanceof VoiceProtocolError)) throw error }
+    } finally {
+      terminated = true; buffered.length = 0
+      if (closed) setStatus('closed')
+      try { await connection?.close() }
+      finally { binding?.dispose(); container.remove(); await hooks.dh2d.afterClosingSession(session) }
+    }
+  })()
+  void completed.catch(() => {})
+  return session
+}
 
-    return session
+/** Existing scheduled reconnect policy: idle at interval, otherwise next
+ * sleeping/listening observation after the same interval. No media timer. */
+async function untilFailed(connection: VoiceClientConnection, reconnectInterval: number, scope: ReturnType<typeof abortable>) {
+  let status = 'sleeping', finish!: () => void
+  const start = Date.now(), done = new Promise<void>(resolve => { finish = resolve })
+  const unregister = scope.onabort(finish)
+  const off = connection.on('message', message => {
+    if (message.type !== 'status_change') return
+    status = message.status
+    if (reconnectInterval > 0 && ['sleeping', 'listening'].includes(status) && Date.now() - start > reconnectInterval) finish()
+  })
+  const timer = reconnectInterval > 0 ? setTimeout(() => { if (status === 'sleeping') finish() }, reconnectInterval) : undefined
+  try { await Promise.race([done, connection.failure]) }
+  catch (error) { if (error instanceof VoiceProtocolError) throw error }
+  finally { if (timer !== undefined) clearTimeout(timer); off(); unregister() }
 }

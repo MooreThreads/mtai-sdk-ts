@@ -1,53 +1,13 @@
+import type { AvatarStatus } from '../voice/avatarMediaHost';
 import { DHConnectionEvents, DHConnectionEventTypes, DHInputMessage, EventSource, UnionEqual } from "../types";
-import type { VoiceSessionSnapshot } from '../voice/sessionSnapshot';
 import type { VoiceClientToolHandler } from "../voice/channelBinding";
 
-/**
- * Represents a connection to the server.
- */
-export type DH2DConnection = EventSource<DHConnectionEvents> & {
-  /**
-   * The unique identifier for the session.
-   */
-  readonly sessionId: string
-  /**
-   * The WebSocket connection to the server.
-   */
-  readonly ws: WebSocket
-  /**
-   * The WebRTC connection to the server.
-   */
-  readonly pc: RTCPeerConnection
-  /**
-   * The WebRTC connection to the server for audio.
-   */
-  readonly audioPc?: RTCPeerConnection
-}
-/**
- * Represents the HTML elements used for the player.
- */
-export type DH2DPlayerElements = {
-  /** Untransformed host for SDK-owned UI. */
-  container?: HTMLElement
-  /** Releases player presentation listeners and error UI. */
-  dispose?: () => void
-  /** Shows a terminal error over the video; omit the message to clear it. */
-  showError?: (message?: string) => void
-  /** Shows a nonfatal voice warning in the same slot as terminal errors. */
-  showVoiceNotice?: (message?: string) => void
-  /**
-   * The video element used to display the video stream.
-   */
-  video: HTMLVideoElement
-  /**
-   * Optional canvas element used as a cover or overlay for the video.
-   */
-  cover?: HTMLCanvasElement
-}
+/** Conversation-owned UI container, independent of media presentation. */
+export type DH2DPlayerElements = { container?: HTMLElement }
 /**
  * Voice-client avatar mode: the SDK talks to the local voice client for
- * voice protocol traffic and exchanges the WebRTC offer directly with DH2D
- * using the canonical session id reported by `dh_2d_session_ready`.
+ * voice protocol traffic and attaches native local output using the canonical
+ * session id reported by `dh_2d_session_ready`.
  */
 export type DH2DVoiceClientConfig = {
   /**
@@ -58,7 +18,7 @@ export type DH2DVoiceClientConfig = {
   interaction_endpoint: string,
   /**
    * HTTP endpoint of the DH2D server used for voice-client avatar
-   * operations: avatar discovery and the direct WebRTC offer exchange,
+   * operations: avatar discovery,
    * for example `http://192.168.10.23:32107`. It is independent of the
    * global legacy `Config.endpoint`; a partial runtime config that omits
    * it falls back to that legacy endpoint.
@@ -111,9 +71,8 @@ export type DH2DSessionConfig = {
   rtcConfiguration?: RTCConfiguration
 
   /**
-   * Age-based connection replacement interval in milliseconds. Real
-   * transport failures still reconnect independently.
-   * @default 20 minutes for direct DH2D; disabled in voice-client mode
+   * The interval to reconnect to the server.
+   * @default 20 * 60 * 1000 (20 minutes)
    */
   reconnectInterval?: number
 
@@ -155,14 +114,13 @@ export type ResolvedDH2DSessionConfig = Required<Omit<DH2DSessionConfig, 'voiceC
 }
 
 export type DH2DSessionEvents = DHConnectionEvents & {
+  mediaStatus: AvatarStatus
   statuschange: typeof DH2DSessionStatus[number]
-  /** Replays the current snapshot on subscribe; undefined means no current snapshot. */
-  snapshot: VoiceSessionSnapshot | undefined
 }
 export const DH2DSessionEventTypes = [
   ...DHConnectionEventTypes,
+  "mediaStatus",
   "statuschange",
-  "snapshot",
 ] as const;
 /**
  * Represents a session with the server.
@@ -180,11 +138,12 @@ export type DH2DSession = EventSource<DH2DSessionEvents> & {
    * The current status of the session.
    */
   readonly status: typeof DH2DSessionStatus[number]
-  /** Latest accepted immutable voice-client snapshot, absent in legacy sessions or during retirement. */
-  readonly snapshot: VoiceSessionSnapshot | undefined
-  /** Rebuilds the current voice avatar player without reconnecting. False if no live player is owned.
-   * A true result confirms play() fulfilled, not that sound or frames reached the user. */
-  readonly resetAvatarPlayback: () => Promise<boolean>
+  readonly mediaStatus: AvatarStatus
+  attachMedia(): Promise<void>
+  detachMedia(): Promise<void>
+  /** SDK presentation entry; no native media ownership in the view. */
+  mountAvatar(selector: string): void
+  unmountAvatar(): void
 
   /**
    * Sends a configuration message to the server.
