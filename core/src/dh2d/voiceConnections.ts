@@ -14,7 +14,8 @@ import {
 import { createVoiceMicrophone } from "../voice/microphone"
 import { createVoiceInputControl } from '../voice/inputControl'
 import { DH2DConnection, DH2DPlayerElements, ResolvedDH2DSessionConfig } from "./types"
-import { avatarTimingNow, createAvatarPlayback, AvatarFrameContext } from "./avatarMedia"
+import { avatarTimingNow, createAvatarPlayback, AvatarFrameContext, type AvatarFrameRequester } from "./avatarMedia"
+import type { AvatarTrackStripeSource } from './avatarStripeTrackPipeline'
 import { createReceiverStats } from "./receiverStats"
 import { createChannelBindingUI } from '../voice/channelBindingUI'
 import { createPlayerErrorBadge, voiceNoticeMessage } from './serviceUnavailableBadge'
@@ -245,7 +246,14 @@ async function connectOnce(
   innerAbortable.onabort(() => {
     running = false
   })
-  let ownedStream: MediaStream | undefined
+  let remoteVideoTrack: MediaStreamTrack | undefined, remoteAudioTrack: MediaStreamTrack | undefined
+  let attachedPair: { video: MediaStreamTrack, audio: MediaStreamTrack } | undefined
+  let rawStream: MediaStream | undefined, ownedStream: MediaStream | undefined
+  let trackStripeSource: AvatarTrackStripeSource | undefined
+  let recoveredToRaw = false
+  let pipelineGeneration = 0, attachmentGeneration = 0
+  const retiredPipelines = new Set<Promise<void>>()
+  let frameRequester: AvatarFrameRequester | null = null
   const ownsVideo = () => ownedStream !== undefined && elements.video.srcObject === ownedStream
   let videoVisible = false
   let avatarReset: Promise<boolean> | undefined
@@ -254,14 +262,24 @@ async function connectOnce(
     if (avatarReset) return avatarReset
     const video = elements.video
     const stream = ownedStream
-    const current = () => !signal.aborted && running && !disposed && videoVisible && ownedStream === stream && ownsVideo()
+    let resetGeneration = attachmentGeneration
+    const current = () => !signal.aborted && running && !disposed && videoVisible && ownedStream === stream
+      && attachmentGeneration === resetGeneration && ownsVideo()
     avatarReset = Promise.resolve().then(async () => {
       if (!stream || !current() || video.ended || !stream.getVideoTracks().some(track => track.readyState === 'live')
           || !stream.getAudioTracks().some(track => track.readyState === 'live')) return false
       try {
-        // Reset Chromium's player and audio output, not the WebRTC stream or turn tracker.
+        // Reset Chromium's player and audio output while preserving the pipeline and turn tracker.
+        resetGeneration = ++attachmentGeneration
+        avatarPlayback?.notifyVideoReset()
         video.srcObject = null
-        try { video.load() } finally { video.srcObject = stream }
+        try { video.load() } finally {
+          if (running && !disposed && attachmentGeneration === resetGeneration && video.srcObject === null) {
+            resetGeneration = ++attachmentGeneration
+            video.srcObject = stream
+          }
+        }
+        if (!current()) return false
         await video.play()
         return current()
       } catch (error) {
@@ -527,41 +545,57 @@ async function connectOnce(
     }
   }
 
+  function trackPipelineRetirement(retired: Promise<void>): void {
+    retiredPipelines.add(retired)
+    void retired.finally(() => retiredPipelines.delete(retired)).catch(() => {})
+  }
+
+  function takePipeline() {
+    const previous = trackStripeSource
+    trackStripeSource = undefined
+    if (previous) trackPipelineRetirement(previous.retired)
+    return previous
+  }
+  function recoverFromPipelineError(failedSource: AvatarTrackStripeSource, failedRawStream: MediaStream, failedPipelineGen: number, reason: string) {
+    if (!running || disposed || !ownsVideo() || failedSource !== trackStripeSource || failedRawStream !== rawStream
+        || failedPipelineGen !== pipelineGeneration || ownedStream !== failedSource.stream) return
+    takePipeline()
+    recoveredToRaw = true
+    pipelineGeneration++
+    const recoveryAttachGen = ++attachmentGeneration
+    avatarPlayback?.rebindSource(undefined)
+    if (!running || disposed || !ownsVideo() || attachmentGeneration !== recoveryAttachGen || ownedStream !== failedSource.stream) return
+    ownedStream = failedRawStream
+    const video = elements.video
+    video.srcObject = failedRawStream
+    diagnostic(() => `avatar_track_pipeline_restored reason=${reason}`)
+    const current = () => running && !disposed && ownsVideo() && attachmentGeneration === recoveryAttachGen
+    if (!current()) return
+    void (async () => {
+      try {
+        await video.play?.()
+        if (current()) diagnostic(() => `avatar_track_pipeline_play_result outcome=fulfilled ${mediaState()}`)
+      } catch (error) {
+        if (!current()) return
+        diagnostic(() => `avatar_track_pipeline_play_result outcome=rejected ${mediaState()}`)
+        rejectConnection(error instanceof Error ? error : new Error('avatar track recovery play failed'))
+      }
+    })()
+  }
+
   const videoReady = new Promise<void>((resolve, reject) => {
     innerAbortable.onabort(() => reject(new Error('connection aborted')))
     const video = elements.video
-    let videoTrack = false
-    let audioTrack = false
-    const onTrack = (event: RTCTrackEvent) => {
-      if (!running || (ownedStream !== undefined && !ownsVideo())) return
-      if (event.track.kind === 'video') {
-        sessionLogger.log('video track added')
-        videoTrack = true
-      } else if (event.track.kind === 'audio') {
-        sessionLogger.log('audio track added')
-        audioTrack = true
-      }
-      if (videoTrack && audioTrack) {
-        ownedStream = event.streams[0]
-        video.srcObject = ownedStream
-        sessionLogger.log('video source ready')
-      }
-    }
-    pc.addEventListener('track', onTrack)
-    innerAbortable.onabort(() => pc.removeEventListener('track', onTrack))
-    const onCanPlay = () => {
-      if (!running || !ownsVideo()) return
-      video.removeEventListener('canplay', onCanPlay)
-      videoVisible = true
-      const cover = elements.cover
-      sessionLogger.log('video canplay')
+    const playAttachedMedia = () => {
+      const playAttachmentGen = attachmentGeneration
+      const current = () => running && !disposed && ownsVideo() && attachmentGeneration === playAttachmentGen
+      if (!current()) return
       const play = video.play()
       // Observe the native promise without awaiting it or gating readiness.
       void play?.then(() => {
-        if (!running || disposed || !ownsVideo()) return
-        diagnostic(() => `avatar_media_play_result outcome=fulfilled ${mediaState()}`)
+        if (current()) diagnostic(() => `avatar_media_play_result outcome=fulfilled ${mediaState()}`)
       }, (error: any) => {
-        if (!running || disposed || !ownsVideo()) return
+        if (!current()) return
         let reason = 'failed'
         try {
           const name = error?.name
@@ -571,6 +605,70 @@ async function connectOnce(
         } catch { /* never inspect or serialize the exception body */ }
         diagnostic(() => `avatar_media_play_result outcome=rejected reason=${reason} ${mediaState()}`)
       })
+    }
+    const onTrack = (event: RTCTrackEvent) => {
+      if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
+      if (event.track.kind === 'video') {
+        sessionLogger.log('video track added')
+        if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
+        remoteVideoTrack = event.track
+      } else if (event.track.kind === 'audio') {
+        sessionLogger.log('audio track added')
+        if (!running || disposed || (ownedStream !== undefined && !ownsVideo())) return
+        remoteAudioTrack = event.track
+      } else return
+      const videoTrack = remoteVideoTrack, audioTrack = remoteAudioTrack
+      if (!videoTrack || !audioTrack || (videoTrack.readyState !== undefined && videoTrack.readyState !== 'live')
+          || (audioTrack.readyState !== undefined && audioTrack.readyState !== 'live')) return
+      if (attachedPair?.video === videoTrack && attachedPair.audio === audioTrack) return
+
+      let reusableStream: MediaStream | undefined = event.streams?.[0]
+      if (reusableStream && typeof reusableStream.getVideoTracks === 'function' && typeof reusableStream.getAudioTracks === 'function') {
+        const vTracks = reusableStream.getVideoTracks(), aTracks = reusableStream.getAudioTracks()
+        if (vTracks.length !== 1 || vTracks[0] !== videoTrack || aTracks.length !== 1 || aTracks[0] !== audioTrack) reusableStream = undefined
+      }
+      const nextRawStream = reusableStream ?? new MediaStream([videoTrack, audioTrack])
+      const myPipelineGen = ++pipelineGeneration
+      attachmentGeneration++
+      takePipeline()?.dispose()
+      recoveredToRaw = false
+      const nextFrameRequester = hooks.dh2d.createAvatarFrameRequester(video)
+      if (!running || disposed || (ownedStream !== undefined && !ownsVideo()) || pipelineGeneration !== myPipelineGen) return
+      frameRequester = nextFrameRequester
+      if (frameRequester) {
+        let created: AvatarTrackStripeSource | null = null
+        created = hooks.dh2d.createAvatarStripeTrackPipeline({
+          rawStream: nextRawStream, videoTrack, audioTrack, logger: sessionLogger,
+          onPipelineError: reason => {
+            if (created) recoverFromPipelineError(created, nextRawStream, myPipelineGen, reason)
+          },
+        })
+        if (!running || disposed || (ownedStream !== undefined && !ownsVideo()) || pipelineGeneration !== myPipelineGen) {
+          if (created) {
+            trackPipelineRetirement(created.retired)
+            created.dispose()
+          }
+          return
+        }
+        trackStripeSource = created ?? undefined
+      }
+      attachedPair = { video: videoTrack, audio: audioTrack }
+      rawStream = nextRawStream
+      ownedStream = trackStripeSource?.stream ?? nextRawStream
+      video.srcObject = ownedStream
+      avatarPlayback?.rebindSource(trackStripeSource)
+      sessionLogger.log('video source ready')
+      if (videoVisible) playAttachedMedia()
+    }
+    pc.addEventListener('track', onTrack)
+    innerAbortable.onabort(() => pc.removeEventListener('track', onTrack))
+    const onCanPlay = () => {
+      if (!running || !ownsVideo()) return
+      video.removeEventListener('canplay', onCanPlay)
+      videoVisible = true
+      const cover = elements.cover
+      sessionLogger.log('video canplay')
+      playAttachedMedia()
       if (cover != null && cover.style.opacity != '0') {
         const timer = setTimeout(() => {
           if (!running || !ownsVideo()) return
@@ -796,9 +894,15 @@ async function connectOnce(
     // retirement alongside signalling work. Abort callbacks cannot await it;
     // attempt failure and normal disconnect both join this same result.
     const inputRetirement = inputControl.dispose()
+    const retiringPipeline = takePipeline()
     retirement = Promise.allSettled([avatarReady, videoReady, handshakeReady, protocolReady, ...offers, inputRetirement]).then(results => {
-      const inputResult = results[results.length - 1]
-      if (inputResult.status === 'rejected') throw inputResult.reason
+      const checkInputRetirement = (): void => {
+        const inputResult = results[results.length - 1]
+        if (inputResult.status === 'rejected') throw inputResult.reason
+      }
+      // A factory on the current stack can return a source after disposal starts.
+      if (retiredPipelines.size > 0) return Promise.allSettled(retiredPipelines).then(checkInputRetirement)
+      checkInputRetirement()
     })
     void retirement.catch(() => {})
     if (ownsVideo() && videoVisible) drawCover(attemptLogger, elements)
@@ -810,10 +914,14 @@ async function connectOnce(
     voiceBadge = undefined
     receiverStats.stop()
     avatarPlayback?.stop()
+    retiringPipeline?.dispose()
     ws.onopen = null
     ws.onclose = null
     ws.onmessage = null
-    if (ownsVideo()) elements.video.srcObject = null
+    if (ownsVideo()) {
+      attachmentGeneration++
+      elements.video.srcObject = null
+    }
     innerAbortable.abort()
     snapshots.publish(undefined)
     snapshots.unsubscribe()
@@ -843,13 +951,13 @@ async function connectOnce(
     throw error
   }
   receiverStats.request({ performanceOriginMs: typeof performance !== 'undefined' ? performance.timeOrigin : null })
-  const frameRequester = hooks.dh2d.createAvatarFrameRequester(elements.video)
   if (frameRequester) {
     const playback = createAvatarPlayback({
       logger: sessionLogger,
       requestFrame: frameRequester,
       sampleFrame: hooks.dh2d.createAvatarFrameSampler(elements.video),
       createReadback: () => hooks.dh2d.createAvatarStripeReadback<AvatarFrameContext>(elements.video),
+      trackStripeSource, trackProcessorRecovered: recoveredToRaw, ownsVideo,
       onPlaybackEnded: acknowledgePlaybackEnd,
       onTurnObserved: turnId => {
         adapter.observeAvatarTurn(turnId)

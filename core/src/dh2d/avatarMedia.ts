@@ -1,6 +1,7 @@
 import { Logger } from '../types'
-import { createTurnTransitionTracker, decodeTurnStripe, stripeLumaFromImageData, TURN_STRIPE_HEIGHT } from './turnStripe'
+import { createTurnTransitionTracker, decodeTurnStripe, stripeLumaFromImageData, TURN_STRIPE_HEIGHT, type TurnStripeDecodeResult } from './turnStripe'
 import { AvatarStripeReadback, StripePixels, StripeReadbackSample, StripeReadbackTiming } from './avatarStripeReadback'
+import { timingNowOrNull, type AvatarTrackStripeSample, type AvatarTrackStripeSource } from './avatarStripeTrackPipeline'
 
 export type AvatarFrameRequester = {
   (onFrame: (now?: number, metadata?: Partial<VideoFrameCallbackMetadata>) => void): () => void,
@@ -12,6 +13,7 @@ export type AvatarFrameContext = {
   generation: number, sequence: number, callbackEntryMs: number | null,
   frameTiming: string, callbackNowMs: number | null, rtpTimestamp: number | null,
   performanceOriginMs: number | null,
+  mediaTime: number | null, presentedFrames: number | null, attachmentGeneration: number,
 }
 export type AvatarPlaybackOptions = {
   logger?: Logger,
@@ -20,6 +22,9 @@ export type AvatarPlaybackOptions = {
   sampleFrame: AvatarFrameSampler,
   createReadback?: () => AvatarStripeReadback<AvatarFrameContext> | null,
   requestRetirement?: AvatarRetirementRequester,
+  trackStripeSource?: AvatarTrackStripeSource,
+  trackProcessorRecovered?: boolean,
+  ownsVideo?: () => boolean,
   onPlaybackEnded: (_: string, source?: 'stripe' | 'lifecycle', nextTurnId?: string) => void,
   /** Every validated observation, including repeats; invalid evidence never means idle. */
   onTurnObserved?: (_: string) => void,
@@ -36,10 +41,6 @@ function finiteNumber(value: unknown): number | null {
 }
 function finiteDifference(end: number | null, start: number | null): number | null {
   return end !== null && start !== null ? finiteNumber(end - start) : null
-}
-function timingNowOrNull(): number | null {
-  try { return typeof performance !== 'undefined' && typeof performance.now === 'function' ? finiteNumber(performance.now()) : null }
-  catch { return null }
 }
 function originOrNull(): number | null {
   try { return finiteNumber(typeof performance !== 'undefined' ? performance.timeOrigin : undefined) } catch { return null }
@@ -65,12 +66,26 @@ export const requestAvatarRetirement: AvatarRetirementRequester = callback => {
   return () => cancelAnimationFrame(id)
 }
 
+type ReadbackDiagnostic = { backend: 'webgl2' | 'track_processor', sequence: number, generation: number }
+  & Record<string, number | string | boolean | null | undefined>
+const trackStatFields = [
+  ['misses', 'misses'], ['startupMisses', 'startup_misses'], ['invalidTimestampMisses', 'invalid_ts_misses'],
+  ['prunedSkipped', 'pruned_skipped'], ['evictions', 'evictions'], ['unsupportedFrames', 'unsupported'],
+  ['extractionFailures', 'extraction_failures'], ['untaggedFrames', 'untagged'],
+] as const
+
 /** One tracker/lifecycle owner for synchronous and asynchronous sampled evidence. */
 export function createAvatarPlayback(options: AvatarPlaybackOptions) {
   const logger = options.logger, tracker = createTurnTransitionTracker()
-  let stopped = true, generation = 0
+  let stopped = true, generation = 0, attachmentGeneration = 0
   let cancelFrame: (() => void) | undefined, cancelRetirement: (() => void) | undefined
   let readback: AvatarStripeReadback<AvatarFrameContext> | undefined
+  let trackSource = options.trackStripeSource, usedTrackProcessor = false
+  let lastObservedPresentedFrames: number | null = null
+  let totalPresentations = 0, cpuHits = 0, duplicatePresentations = 0, canvasFallbacks = 0
+  const trackCounts = () => trackStatFields.map(([key]) => trackSource?.stats[key] ?? 0)
+  let trackBaseline = trackCounts(), retiredTrackCounts = trackBaseline.map(() => 0)
+  const ownsVideo = options.ownsVideo ?? (() => true)
   const requestRetirement = options.requestRetirement ?? (typeof requestAnimationFrame === 'function' ? requestAvatarRetirement : undefined)
   let lastObservedTurnId: string | undefined, observerStartedEpochMs: number | null = null
   const startedTurns = new Set<string>()
@@ -87,7 +102,14 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
     try { logger?.error('avatar frame observation failed', 'observation_failed') } catch { /* isolated */ }
     return frameState('observation_failed')
   }
-  function active(context: AvatarFrameContext) { return !stopped && context.generation === generation }
+  function active(context: AvatarFrameContext) {
+    return !stopped && context.generation === generation && context.attachmentGeneration === attachmentGeneration
+  }
+  function readbackStats() {
+    const counts = trackCounts()
+    return ` total_presentations=${totalPresentations} cpu_hits=${cpuHits} duplicate_presentations=${duplicatePresentations} canvas_fallbacks=${canvasFallbacks}`
+      + trackStatFields.map(([, field], i) => ` ${field}=${retiredTrackCounts[i] + counts[i] - trackBaseline[i]}`).join('')
+  }
   diagnostic(() => 'avatar_observer phase=created')
 
   function consume(image: StripePixels | null, context: AvatarFrameContext, samplingEndMs: number | null, readbackTiming?: StripeReadbackTiming): string | undefined {
@@ -97,8 +119,30 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
     const decodeStartMs = readbackTiming ? timingNowOrNull() : undefined
     const { tokens, packet, failures } = decodeTurnStripe(stripeLumaFromImageData(image), image.width)
     const decodingEndMs = timingNowOrNull()
+    const readbackDiag: ReadbackDiagnostic | undefined = readbackTiming && {
+      backend: 'webgl2', sequence: context.sequence, generation: context.generation, ...readbackTiming,
+      decode_start_ms: decodeStartMs, decode_end_ms: decodingEndMs,
+    }
+    return consumeDecoded({ packet, tokens, failures, width: image.width, height: image.height }, context, samplingEndMs, decodingEndMs, readbackDiag)
+  }
+  function consumeTrackSample(sample: AvatarTrackStripeSample, context: AvatarFrameContext) {
+    if (!active(context)) return
+    sampledFrames++
+    const deliveryMs = timingNowOrNull()
+    return consumeDecoded(sample, context, sample.copyEndMs, sample.predecodeEndMs, {
+      backend: 'track_processor', sequence: context.sequence, generation: context.generation, tag_us: sample.tagUs,
+      copy_start_ms: sample.copyStartMs, copy_end_ms: sample.copyEndMs,
+      predecode_start_ms: sample.predecodeStartMs, predecode_end_ms: sample.predecodeEndMs, delivery_ms: deliveryMs,
+      predecode_to_callback_ms: finiteDifference(context.callbackEntryMs, sample.predecodeEndMs),
+      callback_to_delivery_ms: finiteDifference(deliveryMs, context.callbackEntryMs),
+    })
+  }
+  function consumeDecoded(
+    { packet, tokens, failures, width, height }: TurnStripeDecodeResult & { width: number, height: number },
+    context: AvatarFrameContext, samplingEndMs: number | null, decodingEndMs: number | null, readbackDiag?: ReadbackDiagnostic,
+  ): string | undefined {
     if (packet) validFrames++; else invalidFrames++
-    const stateRecord = frameState(packet ? 'decode_valid' : 'decode_invalid', ` sample=nonnull width=${finiteNumber(image.width)} height=${finiteNumber(image.height)} invalid_repetitions=${failures}`, context.sequence)
+    const stateRecord = frameState(packet ? 'decode_valid' : 'decode_invalid', ` sample=nonnull width=${finiteNumber(width)} height=${finiteNumber(height)} invalid_repetitions=${failures}`, context.sequence)
     const { endedTurnId, observedTurnId } = tracker.observe(tokens)
     const changed = observedTurnId !== undefined && observedTurnId !== lastObservedTurnId
     const previousTurnId = lastObservedTurnId
@@ -107,26 +151,26 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
     const at = changed || firstActive ? avatarTimingNow() : 0
     const epochMs = changed || firstActive ? Date.now() : 0
     const observationStartedEpochMs = observerStartedEpochMs
+    const stats = changed && usedTrackProcessor ? readbackStats() : ''
     if (changed) lastObservedTurnId = observedTurnId
     if (endedTurnId !== undefined) options.onPlaybackEnded(endedTurnId, 'stripe', observedTurnId)
     if (!active(context)) return
     if (observedTurnId !== undefined) options.onTurnObserved?.(observedTurnId)
     // Record evidence already established before a listener stopped/restarted;
     // only future delivery and the deferred diagnostic hook are fenced.
+    const timing = () => ' observation_timing=' + JSON.stringify({
+      callback_entry_ms: context.callbackEntryMs, sampling_end_ms: samplingEndMs, decoding_end_ms: decodingEndMs,
+      callback_to_sampling_ms: finiteDifference(samplingEndMs, context.callbackEntryMs),
+      sampling_to_decoding_ms: finiteDifference(decodingEndMs, samplingEndMs),
+      callback_to_decoding_ms: finiteDifference(decodingEndMs, context.callbackEntryMs),
+    }) + (readbackDiag ? ` readback_timing=${JSON.stringify(readbackDiag)}` : '')
     if (firstActive) diagnostic(() => `avatar_response_started turn=${observedTurnId} stripe_version=2 raw_active=1`
-      + ` generation=${context.generation} epoch_ms=${epochMs} observer_started_epoch_ms=${observationStartedEpochMs}${context.frameTiming}`)
+      + ` generation=${context.generation} epoch_ms=${epochMs} observer_started_epoch_ms=${observationStartedEpochMs}${context.frameTiming}`
+      + (readbackDiag?.backend === 'track_processor' ? timing() : ''))
     if (changed) {
-      diagnostic(() => {
-        const observationTiming = JSON.stringify({
-          callback_entry_ms: context.callbackEntryMs, sampling_end_ms: samplingEndMs, decoding_end_ms: decodingEndMs,
-          callback_to_sampling_ms: finiteDifference(samplingEndMs, context.callbackEntryMs),
-          sampling_to_decoding_ms: finiteDifference(decodingEndMs, samplingEndMs),
-          callback_to_decoding_ms: finiteDifference(decodingEndMs, context.callbackEntryMs),
-        })
-        return `avatar_turn_observed turn=${observedTurnId} previous=${previousTurnId ?? '-'} ended=${endedTurnId ?? '-'}`
-          + ` now=${at.toFixed(3)} epoch_ms=${epochMs}${context.frameTiming} observation_timing=${observationTiming}`
-          + (readbackTiming ? ` readback_timing=${JSON.stringify({ backend: 'webgl2', sequence: context.sequence, generation: context.generation, ...readbackTiming, decode_start_ms: decodeStartMs, decode_end_ms: decodingEndMs })}` : '')
-      })
+      diagnostic(() => `avatar_turn_observed turn=${observedTurnId} previous=${previousTurnId ?? '-'} ended=${endedTurnId ?? '-'}`
+        + ` now=${at.toFixed(3)} epoch_ms=${epochMs}${context.frameTiming}${timing()}`)
+      if (stats) diagnostic(() => `avatar_readback_stats turn=${observedTurnId} generation=${context.generation}${stats}`)
       Promise.resolve().then(() => {
         if (active(context)) {
           try { options.onTurnChanged?.(observedTurnId, {
@@ -173,28 +217,59 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
     }
   }
   function scheduleFrame() {
-    const scheduledGeneration = generation
+    const scheduledGeneration = generation, scheduledAttachmentGeneration = attachmentGeneration
     cancelFrame = options.requestFrame((now, metadata) => {
-      if (!stopped && generation === scheduledGeneration) observe(now, metadata)
+      if (!stopped && generation === scheduledGeneration && attachmentGeneration === scheduledAttachmentGeneration) {
+        observe(now, metadata, scheduledAttachmentGeneration)
+      }
     })
   }
-  function observe(now?: number, metadata?: Partial<VideoFrameCallbackMetadata>) {
-    if (stopped) return
+  function sampleCanvas(context: AvatarFrameContext) {
+    if (!active(context) || !ownsVideo()) return
+    if (usedTrackProcessor) {
+      totalPresentations++
+      canvasFallbacks++
+    }
+    return consume(options.sampleFrame(), context, timingNowOrNull())
+  }
+  function observe(now: number | undefined, metadata: Partial<VideoFrameCallbackMetadata> | undefined, callbackAttachmentGeneration: number) {
+    if (stopped || callbackAttachmentGeneration !== attachmentGeneration) return
+    const callbackGeneration = generation
     const callbackEntryMs = timingNowOrNull()
-    frameCount++
+    const presentedFrames = safeMetadataNumber(metadata, 'presentedFrames')
     let frameTiming = ''
     try { frameTiming = ` frame_timing=${frameTimingSnapshot(now, metadata)}` } catch { /* snapshot failure never affects observations */ }
     const context: AvatarFrameContext = {
-      generation, sequence: frameCount, callbackEntryMs, frameTiming,
+      generation: callbackGeneration, sequence: frameCount + 1, callbackEntryMs, frameTiming, attachmentGeneration: callbackAttachmentGeneration,
       callbackNowMs: finiteNumber(now), rtpTimestamp: safeMetadataNumber(metadata, 'rtpTimestamp'), performanceOriginMs: originOrNull(),
+      mediaTime: safeMetadataNumber(metadata, 'mediaTime'), presentedFrames,
     }
-    const first = frameCount === 1 ? `avatar_observer phase=first_callback generation=${generation} frame_count=1`
+    const first = context.sequence === 1 ? `avatar_observer phase=first_callback generation=${callbackGeneration} frame_count=1`
       + ` width=${safeMetadataNumber(metadata, 'width')} height=${safeMetadataNumber(metadata, 'height')}`
-      + ` media_time=${safeMetadataNumber(metadata, 'mediaTime')}${frameTiming}` : ''
+      + ` media_time=${context.mediaTime}${frameTiming}` : ''
+    if (!active(context)) return
+    if (!ownsVideo()) { scheduleFrame(); return }
+    if (usedTrackProcessor && presentedFrames !== null && presentedFrames === lastObservedPresentedFrames) {
+      duplicatePresentations++
+      scheduleFrame()
+      return
+    }
+    if (presentedFrames !== null) lastObservedPresentedFrames = presentedFrames
+    frameCount++
     let stateRecord: string | undefined
     try {
       const owner = readback
-      if (owner) {
+      if (trackSource?.active) {
+        const outcome = trackSource.consumeForFrame(context.mediaTime, { presentedFrames, rtpTimestamp: context.rtpTimestamp })
+        if (active(context)) {
+          if (outcome.kind === 'hit') {
+            totalPresentations++
+            cpuHits++
+            stateRecord = consumeTrackSample(outcome.sample, context)
+          } else if (outcome.kind === 'duplicate') duplicatePresentations++
+          else stateRecord = sampleCanvas(context)
+        }
+      } else if (owner) {
         try {
           // Capture now, before saturation can block or emit reentrant listeners.
           if (owner.prepare()) {
@@ -212,15 +287,52 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
           } else stateRecord = consume(null, context, timingNowOrNull())
         } catch {
           if (active(context) && readback === owner) fallback()
-          if (active(context) && !readback) stateRecord = consume(options.sampleFrame(), context, timingNowOrNull())
+          if (!readback) stateRecord = sampleCanvas(context)
         }
-      } else stateRecord = consume(options.sampleFrame(), context, timingNowOrNull())
+      } else stateRecord = sampleCanvas(context)
     } catch { if (active(context)) stateRecord = failure() }
     if (active(context)) scheduleFrame()
     if (first) diagnostic(() => first)
     if (stateRecord) diagnostic(() => stateRecord!)
   }
+  function resetAttachment() {
+    attachmentGeneration++
+    lastObservedPresentedFrames = null
+    cancelFrame?.(); cancelFrame = undefined
+  }
   return {
+    rebindSource(nextTrackSource?: AvatarTrackStripeSource) {
+      resetAttachment()
+      cancelRetirement?.(); cancelRetirement = undefined
+      const owner = readback; readback = undefined; owner?.dispose()
+      const previous = trackSource
+      const next = nextTrackSource?.active ? nextTrackSource : undefined
+      if (previous !== next) {
+        if (!stopped) {
+          const counts = trackCounts()
+          retiredTrackCounts = retiredTrackCounts.map((count, i) => count + counts[i] - trackBaseline[i])
+        }
+        previous?.setObserving(false)
+        trackSource = next
+        trackBaseline = trackCounts()
+      }
+      if (next) {
+        next.resetPresentationTracking()
+        if (!stopped) {
+          next.setObserving(true)
+          if (!usedTrackProcessor) diagnostic(() => 'avatar_readback backend=track_processor')
+          usedTrackProcessor = true
+        }
+      } else if (previous && usedTrackProcessor && !stopped) {
+        diagnostic(() => 'avatar_readback backend=canvas2d reason=track_processor_unavailable')
+      }
+      if (!stopped) scheduleFrame()
+    },
+    notifyVideoReset() {
+      resetAttachment()
+      trackSource?.resetPresentationTracking()
+      if (!stopped) scheduleFrame()
+    },
     start() {
       if (!stopped) return
       stopped = false; generation++
@@ -229,7 +341,17 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
       tracker.reset(); startedTurns.clear(); lastObservedTurnId = undefined
       frameCount = nullSamples = sampledFrames = validFrames = invalidFrames = observationFailures = saturations = 0
       lastFrameCategory = undefined
-      if (options.createReadback && requestRetirement) {
+      lastObservedPresentedFrames = null
+      totalPresentations = cpuHits = duplicatePresentations = canvasFallbacks = 0
+      trackBaseline = trackCounts()
+      retiredTrackCounts = trackBaseline.map(() => 0)
+      usedTrackProcessor = trackSource !== undefined || options.trackProcessorRecovered === true
+      if (trackSource?.active) {
+        trackSource.setObserving(true)
+        diagnostic(() => 'avatar_readback backend=track_processor')
+      } else if (usedTrackProcessor) {
+        diagnostic(() => 'avatar_readback backend=canvas2d reason=track_processor_unavailable')
+      } else if (options.createReadback && requestRetirement) {
         try { readback = options.createReadback() ?? undefined } catch { readback = undefined }
         diagnostic(() => `avatar_readback backend=${readback ? 'webgl2' : 'canvas2d'}`)
       }
@@ -241,11 +363,13 @@ export function createAvatarPlayback(options: AvatarPlaybackOptions) {
       stopped = true; generation++
       cancelFrame?.(); cancelFrame = undefined
       cancelRetirement?.(); cancelRetirement = undefined
+      lastObservedPresentedFrames = null
       const owner = readback; readback = undefined; owner?.dispose()
+      if (wasRunning) trackSource?.setObserving(false)
       tracker.reset(); startedTurns.clear(); lastObservedTurnId = undefined
       if (wasRunning) diagnostic(() => `avatar_observer phase=stopped generation=${stoppedGeneration} frame_count=${frameCount}`
         + ` null_samples=${nullSamples} sampled_frames=${sampledFrames} valid_frames=${validFrames}`
-        + ` invalid_frames=${invalidFrames} observation_failures=${observationFailures}`)
+        + ` invalid_frames=${invalidFrames} observation_failures=${observationFailures}${usedTrackProcessor ? readbackStats() : ''}`)
     },
     /** A fenced new output start can reuse a single settled stripe ID. */
     readmitOutput(turnId: string) {
@@ -267,7 +391,7 @@ export function createAvatarFrameSampler(video: HTMLVideoElement): AvatarFrameSa
   return () => {
     if (typeof document === 'undefined') return null
     const width = video.videoWidth
-    if (!width) return null
+    if (!width || video.videoHeight < TURN_STRIPE_HEIGHT) return null
     if (!canvas) {
       canvas = document.createElement('canvas'); canvas.width = width; canvas.height = TURN_STRIPE_HEIGHT
       context = canvas.getContext('2d', { willReadFrequently: false }) ?? undefined

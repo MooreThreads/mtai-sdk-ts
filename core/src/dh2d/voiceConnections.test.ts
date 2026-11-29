@@ -360,10 +360,10 @@ async function readyRealSession(video: any, serviceEpoch?: string) {
   await jest.advanceTimersByTimeAsync(0)
   const peers = FakeRTCPeerConnection.instances.filter(peer => peer.transceivers.some(track => track.kind === 'video'))
   const pc = peers[peers.length - 1]
-  const videoTrack = { readyState: 'live' }, audioTrack = { readyState: 'live' }
+  const videoTrack = { kind: 'video', readyState: 'live' }, audioTrack = { kind: 'audio', readyState: 'live' }
   const stream = { id: 'real', getVideoTracks: () => [videoTrack], getAudioTracks: () => [audioTrack] }
-  pc.dispatch('track', { track: { kind: 'video' }, streams: [stream] })
-  pc.dispatch('track', { track: { kind: 'audio' }, streams: [stream] })
+  pc.dispatch('track', { track: videoTrack, streams: [stream] })
+  pc.dispatch('track', { track: audioTrack, streams: [stream] })
   video.dispatch('canplay')
   await jest.advanceTimersByTimeAsync(0)
   return { ws, pc }
@@ -3534,5 +3534,507 @@ describe('disconnectVoiceClient', () => {
     } finally {
       globals.restore()
     }
+  })
+})
+
+type StripePipelineFactory = typeof hooks.dh2d.createAvatarStripeTrackPipeline
+type StripeSource = NonNullable<ReturnType<StripePipelineFactory>>
+
+class SyntheticAvatarStream {
+  constructor(private readonly tracks: MediaStreamTrack[]) {}
+  getTracks() { return this.tracks.slice() }
+  getVideoTracks() { return this.tracks.filter(track => track.kind === 'video') }
+  getAudioTracks() { return this.tracks.filter(track => track.kind === 'audio') }
+}
+
+function liveAvatarTrack(kind: 'video' | 'audio') {
+  return { kind, readyState: 'live' } as MediaStreamTrack
+}
+
+function syntheticStripePipeline({ rawStream, onPipelineError }: Parameters<StripePipelineFactory>[0]) {
+  const retirement = deferred<void>()
+  let active = true
+  const source = {
+    stream: new SyntheticAvatarStream([liveAvatarTrack('video'), ...rawStream.getAudioTracks()]) as unknown as MediaStream,
+    get active() { return active },
+    retired: retirement.promise,
+    stats: {
+      hits: 0, duplicateHits: 0, misses: 0, startupMisses: 0, invalidTimestampMisses: 0,
+      prunedSkipped: 0, evictions: 0, unsupportedFrames: 0, extractionFailures: 0, untaggedFrames: 0,
+    },
+    setObserving: jest.fn(),
+    resetPresentationTracking: jest.fn(),
+    consumeForFrame: jest.fn<ReturnType<StripeSource['consumeForFrame']>, Parameters<StripeSource['consumeForFrame']>>(
+      () => ({ kind: 'miss', reason: 'not_found' })),
+    dispose: jest.fn(() => { active = false }),
+  } satisfies StripeSource
+  return {
+    source, rawStream, retirement,
+    fail() {
+      active = false
+      onPipelineError!('track_processor_stream_error')
+    },
+  }
+}
+
+describe('voice avatar stripe track pipeline', () => {
+  let cleanup: (() => Promise<void>) | undefined
+
+  afterEach(async () => {
+    await cleanup?.()
+    cleanup = undefined
+  })
+
+  async function start({ hasRvfc = true } = {}) {
+    const globals = setupGlobals()
+    const originalMediaStream = Object.getOwnPropertyDescriptor(globalThis, 'MediaStream')
+    Object.defineProperty(globalThis, 'MediaStream', { configurable: true, value: SyntheticAvatarStream })
+    const pipelines: ReturnType<typeof syntheticStripePipeline>[] = []
+    const factory = jest.spyOn(hooks.dh2d, 'createAvatarStripeTrackPipeline').mockImplementation(options => {
+      const pipeline = syntheticStripePipeline(options)
+      pipelines.push(pipeline)
+      return pipeline.source
+    })
+    const createReadback = jest.spyOn(hooks.dh2d, 'createAvatarStripeReadback').mockReturnValue(null)
+    const scope = abortable()
+    const video = Object.assign(fakeVideo(), {
+      load: jest.fn(),
+      play: jest.fn<Promise<void>, []>().mockResolvedValue(undefined),
+    })
+    const sampleFrame = jest.fn(hooks.dh2d.createAvatarFrameSampler(video))
+    hooks.dh2d.createAvatarFrameSampler = () => sampleFrame
+    let srcObject: MediaProvider | null = null
+    const attach = jest.fn((stream: MediaProvider | null) => { srcObject = stream })
+    Object.defineProperty(video, 'srcObject', { get: () => srcObject, set: attach })
+    type RequestFrame = NonNullable<ReturnType<typeof hooks.dh2d.createAvatarFrameRequester>>
+    let nextFrame: Parameters<RequestFrame>[0] | undefined
+    const requestFrame: RequestFrame = callback => {
+      const frame: typeof callback = (now, metadata) => {
+        if (nextFrame === frame) nextFrame = undefined
+        callback(now, metadata)
+      }
+      nextFrame = frame
+      return () => { if (nextFrame === frame) nextFrame = undefined }
+    }
+    const requester = jest.fn(() => hasRvfc ? requestFrame : null)
+    hooks.dh2d.createAvatarFrameRequester = requester
+    const log = jest.fn<void, unknown[]>()
+    const connecting = connectVoiceClient(createLogger({ debug: log, log, warn: log, error: log }),
+      { video }, createConfig(), scope)
+    void connecting.catch(() => {})
+    let connection: Awaited<typeof connecting> | undefined
+    cleanup = async () => {
+      try {
+        for (const { retirement } of pipelines) retirement.resolve()
+        if (connection) await connection.dispose()
+        else scope.abort()
+        await connecting.catch(() => {})
+      } finally {
+        factory.mockRestore()
+        createReadback.mockRestore()
+        if (originalMediaStream) Object.defineProperty(globalThis, 'MediaStream', originalMediaStream)
+        else Reflect.deleteProperty(globalThis, 'MediaStream')
+        globals.restore()
+      }
+    }
+    const [ws] = FakeWebSocket.instances
+    const [pc] = FakeRTCPeerConnection.instances
+    ws.open()
+    await Promise.resolve()
+    ws.receive(JSON.stringify({ type: 'dh_2d_session_ready', session_id: 'canonical-avatar' }))
+    ws.receive(JSON.stringify({ type: 'session.state', session_id: 'voice-1', state: 'connected', protocol_version: 3 }))
+    const remoteVideo = liveAvatarTrack('video')
+    const remoteAudio = liveAvatarTrack('audio')
+    const sharedStream = new SyntheticAvatarStream([remoteVideo, remoteAudio])
+    const track = (track: MediaStreamTrack, streams = [sharedStream]) => pc.dispatch('track', { track, streams })
+    const pair = () => { track(remoteVideo); track(remoteAudio) }
+    const ready = async () => {
+      video.dispatch('canplay')
+      connection = await connecting
+      video.play.mockClear()
+      return connection
+    }
+    let presentedFrames = 0
+    const present = (turnId: string, pipeline?: typeof pipelines[number]) => {
+      const tagUs = ++presentedFrames * 40_000 + 1
+      if (pipeline) {
+        pipeline.source.consumeForFrame.mockReturnValueOnce({ kind: 'hit', sample: {
+          packet: { turnId, rawAudioActive: true }, tokens: [turnId], failures: 0,
+          width: 64, height: 12, tagUs, copyStartMs: 1, copyEndMs: 2, predecodeStartMs: 3, predecodeEndMs: 4,
+        } })
+      } else {
+        globals.setSample(turnId)
+      }
+      expect(nextFrame).toBeDefined()
+      const metadata = { mediaTime: tagUs / 1_000_000, presentedFrames }
+      nextFrame!(5, metadata)
+      return metadata
+    }
+    const receipts = () => ws.sent.map(data => JSON.parse(data))
+      .filter(frame => frame.type === 'playback.ended').map(frame => frame.turn_id)
+    const logged = (line: string) => log.mock.calls.some(args => args.some(arg => typeof arg === 'string' && arg.includes(line)))
+    return {
+      video, attach, factory, requester, pipelines, createReadback, sampleFrame, track, pair, ready,
+      remoteVideo, remoteAudio, sharedStream, present, receipts, log, logged, pendingFrame: () => nextFrame!,
+      connecting, abort: scope.abort,
+    }
+  }
+
+  test.each([
+    ['video', 'shared'], ['audio', 'shared'],
+    ['video', 'separate'], ['audio', 'separate'],
+    ['video', 'empty'], ['audio', 'empty'],
+  ])('assembles a live track pair with %s first and %s event streams', async (first, layout) => {
+    const ctx = await start()
+    const tracks = first === 'video' ? [ctx.remoteVideo, ctx.remoteAudio] : [ctx.remoteAudio, ctx.remoteVideo]
+    const streams = (track: MediaStreamTrack) => layout === 'shared' ? [ctx.sharedStream]
+      : layout === 'separate' ? [new SyntheticAvatarStream([track])] : []
+    ctx.track(tracks[0], streams(tracks[0]))
+    expect(ctx.video.srcObject).toBeNull()
+    expect(ctx.factory).not.toHaveBeenCalled()
+
+    ctx.track(tracks[1], streams(tracks[1]))
+    expect(ctx.factory).toHaveBeenCalledTimes(1)
+    const [pipeline] = ctx.pipelines
+    if (layout === 'shared') expect(pipeline.rawStream).toBe(ctx.sharedStream)
+    expect(pipeline.rawStream.getVideoTracks()).toEqual([ctx.remoteVideo])
+    expect(pipeline.rawStream.getAudioTracks()).toEqual([ctx.remoteAudio])
+    expect(ctx.requester).toHaveBeenCalledWith(ctx.video)
+    expect(ctx.requester.mock.invocationCallOrder[0]).toBeLessThan(ctx.factory.mock.invocationCallOrder[0])
+    expect(ctx.video.srcObject).toBe(pipeline.source.stream)
+    await ctx.ready()
+    expect(pipeline.source.setObserving).toHaveBeenCalledWith(true)
+    expect(ctx.createReadback).not.toHaveBeenCalled()
+  })
+
+  test('recovers from pipeline failure with only the selected tracks from a multi-track event stream', async () => {
+    const ctx = await start()
+    const mixedStream = new SyntheticAvatarStream([liveAvatarTrack('video'), liveAvatarTrack('audio'), ctx.remoteVideo, ctx.remoteAudio])
+    ctx.track(ctx.remoteVideo, [mixedStream])
+    ctx.track(ctx.remoteAudio, [mixedStream])
+    expect(ctx.factory).toHaveBeenCalledTimes(1)
+    const [options] = ctx.factory.mock.calls[0]
+    expect(options.rawStream).not.toBe(mixedStream)
+    expect(options.videoTrack).toBe(ctx.remoteVideo)
+    expect(options.audioTrack).toBe(ctx.remoteAudio)
+    await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    expect(ctx.video.srcObject).toBe(pipeline.source.stream)
+
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    const restoredVideo = pipeline.rawStream.getVideoTracks(), restoredAudio = pipeline.rawStream.getAudioTracks()
+    expect(restoredVideo).toHaveLength(1)
+    expect(restoredVideo[0]).toBe(ctx.remoteVideo)
+    expect(restoredAudio).toHaveLength(1)
+    expect(restoredAudio[0]).toBe(ctx.remoteAudio)
+  })
+
+  test.each(['initial attach', 'track replacement'])('stays detached when the video-track logger disposes during %s', async phase => {
+    const ctx = await start()
+    const replacing = phase === 'track replacement'
+    let connection: Awaited<typeof ctx.connecting> | undefined
+    if (replacing) {
+      ctx.pair()
+      connection = await ctx.ready()
+      expect(ctx.video.srcObject).toBe(ctx.pipelines[0].source.stream)
+    } else {
+      ctx.track(ctx.remoteAudio)
+    }
+    ctx.log.mockImplementation((...args) => {
+      if (args.includes('video track added')) {
+        if (connection) void connection.dispose()
+        else ctx.abort()
+      }
+    })
+    ctx.attach.mockClear()
+
+    ctx.track(replacing ? liveAvatarTrack('video') : ctx.remoteVideo)
+    expect(ctx.video.srcObject).toBeNull()
+    expect(ctx.attach.mock.calls).toEqual(replacing ? [[null]] : [])
+    expect(ctx.factory).toHaveBeenCalledTimes(replacing ? 1 : 0)
+    for (const { source } of ctx.pipelines) {
+      expect(source.active).toBe(false)
+      expect(source.dispose).toHaveBeenCalledTimes(1)
+    }
+    if (!replacing) await expect(ctx.connecting).rejects.toThrow('connection aborted')
+  })
+
+  test('stays detached when the frame requester disposes the connection and returns null', async () => {
+    const ctx = await start({ hasRvfc: false })
+    ctx.pair()
+    const connection = await ctx.ready()
+    expect(ctx.video.srcObject).toBe(ctx.sharedStream)
+    ctx.requester.mockImplementationOnce(() => {
+      void connection.dispose()
+      return null
+    })
+    ctx.attach.mockClear()
+
+    ctx.track(liveAvatarTrack('video'))
+    expect(ctx.video.srcObject).toBeNull()
+    expect(ctx.attach.mock.calls).toEqual([[null]])
+  })
+
+  test('retires a stripe pipeline returned after the factory aborts its connection', async () => {
+    const ctx = await start()
+    const create = ctx.factory.getMockImplementation()!
+    ctx.factory.mockImplementationOnce(options => {
+      const source = create(options)
+      ctx.abort()
+      return source
+    })
+    const settled = jest.fn()
+    void ctx.connecting.then(settled, settled)
+
+    ctx.pair()
+    const [{ source, retirement }] = ctx.pipelines
+    expect(source.dispose).toHaveBeenCalledTimes(1)
+    expect(source.active).toBe(false)
+    expect(ctx.video.srcObject).toBeNull()
+    expect(ctx.attach).not.toHaveBeenCalled()
+    await flushMicrotasks(20)
+    expect(settled).not.toHaveBeenCalled()
+    retirement.resolve()
+    await expect(ctx.connecting).rejects.toThrow('connection aborted')
+  })
+
+  test.each(['video', 'audio'] as const)('rebuilds an event stream missing the selected %s track even without readyState', async missing => {
+    const ctx = await start()
+    const videoTrack = { kind: 'video' } as MediaStreamTrack
+    const audioTrack = { kind: 'audio' } as MediaStreamTrack
+    const otherTrack = { kind: missing } as MediaStreamTrack
+    const incompleteStream = new SyntheticAvatarStream(missing === 'video' ? [otherTrack, audioTrack] : [videoTrack, otherTrack])
+    ctx.track(videoTrack, [incompleteStream])
+    ctx.track(audioTrack, [incompleteStream])
+    expect(ctx.factory).toHaveBeenCalledTimes(1)
+    const [options] = ctx.factory.mock.calls[0]
+    expect(options.rawStream).not.toBe(incompleteStream)
+    const tracks = options.rawStream.getTracks()
+    expect(tracks).toHaveLength(2)
+    expect(tracks[0]).toBe(videoTrack)
+    expect(tracks[1]).toBe(audioTrack)
+    await ctx.ready()
+  })
+
+  test('skips pipeline creation when the frame requester hook returns null', async () => {
+    const ctx = await start({ hasRvfc: false })
+    ctx.pair()
+    expect(ctx.requester).toHaveBeenCalledWith(ctx.video)
+    expect(ctx.factory).not.toHaveBeenCalled()
+    expect(ctx.video.srcObject).toBe(ctx.sharedStream)
+    await ctx.ready()
+    expect(ctx.pendingFrame()).toBeUndefined()
+  })
+
+  test('ignores repeated events for the same track pair', async () => {
+    const ctx = await start()
+    ctx.pair()
+    await ctx.ready()
+    const frame = ctx.pendingFrame()
+    const attachCount = ctx.attach.mock.calls.length
+    ctx.track(ctx.remoteVideo, [])
+    ctx.track(ctx.remoteAudio, [])
+    expect(ctx.factory).toHaveBeenCalledTimes(1)
+    expect(ctx.attach).toHaveBeenCalledTimes(attachCount)
+    expect(ctx.pipelines[0].source.dispose).not.toHaveBeenCalled()
+    expect(ctx.pendingFrame()).toBe(frame)
+  })
+
+  test('rebinds on replacement and preserves both the current and retired turns', async () => {
+    const ctx = await start()
+    ctx.pair()
+    await ctx.ready()
+    const [original] = ctx.pipelines
+    ctx.present('A0', original)
+    ctx.present('A1', original)
+    expect(ctx.receipts()).toEqual(['A0'])
+    const staleFrame = ctx.pendingFrame()
+    const oldLookupCount = original.source.consumeForFrame.mock.calls.length
+
+    const replacementVideo = liveAvatarTrack('video')
+    ctx.track(replacementVideo, [])
+    const replacement = ctx.pipelines[1]
+    expect(replacement.rawStream.getVideoTracks()[0]).toBe(replacementVideo)
+    expect(replacement.rawStream.getAudioTracks()[0]).toBe(ctx.remoteAudio)
+    expect(original.source.dispose).toHaveBeenCalledTimes(1)
+    expect(replacement.source.setObserving).toHaveBeenCalledWith(true)
+    expect(ctx.video.srcObject).toBe(replacement.source.stream)
+    expect(ctx.video.play).toHaveBeenCalledTimes(1)
+    staleFrame(5, { mediaTime: 0.12, presentedFrames: 3 })
+    expect(original.source.consumeForFrame).toHaveBeenCalledTimes(oldLookupCount)
+    expect(replacement.source.consumeForFrame).not.toHaveBeenCalled()
+    expect(ctx.sampleFrame).not.toHaveBeenCalled()
+    original.fail()
+    expect(ctx.video.srcObject).toBe(replacement.source.stream)
+    expect(ctx.video.play).toHaveBeenCalledTimes(1)
+
+    ctx.present('A0', replacement)
+    expect(ctx.receipts()).toEqual(['A0'])
+    ctx.present('A2', replacement)
+    expect(replacement.source.consumeForFrame).toHaveBeenCalledTimes(2)
+    expect(ctx.receipts()).toEqual(['A0', 'A1'])
+  })
+
+  test('recovers the current pipeline after a successful reset and retains the tracker in Canvas', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    ctx.present('A0', pipeline)
+    const staleFrame = ctx.pendingFrame()
+    const trackingResets = pipeline.source.resetPresentationTracking.mock.calls.length
+
+    await expect(connection.resetAvatarPlayback(new AbortController().signal)).resolves.toBe(true)
+    expect(ctx.video.load).toHaveBeenCalledTimes(1)
+    expect(ctx.video.srcObject).toBe(pipeline.source.stream)
+    expect(ctx.factory).toHaveBeenCalledTimes(1)
+    expect(pipeline.source.resetPresentationTracking).toHaveBeenCalledTimes(trackingResets + 1)
+    staleFrame(5, { mediaTime: 0.08, presentedFrames: 2 })
+    expect(pipeline.source.consumeForFrame).toHaveBeenCalledTimes(1)
+
+    const play = deferred<void>()
+    ctx.video.play.mockReturnValueOnce(play.promise)
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    expect(ctx.video.play).toHaveBeenCalledTimes(2)
+    expect(ctx.logged('avatar_track_pipeline_restored reason=track_processor_stream_error')).toBe(true)
+    expect(ctx.logged('avatar_track_pipeline_play_result')).toBe(false)
+    play.resolve()
+    await play.promise
+    expect(ctx.logged('avatar_track_pipeline_play_result outcome=fulfilled')).toBe(true)
+    expect(ctx.sampleFrame).not.toHaveBeenCalled()
+    ctx.present('A1')
+    expect(ctx.sampleFrame).toHaveBeenCalledTimes(1)
+    expect(pipeline.source.consumeForFrame).toHaveBeenCalledTimes(1)
+    expect(ctx.receipts()).toEqual(['A0'])
+  })
+
+  test('starts the observer on Canvas when the pipeline fails before canplay', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const [pipeline] = ctx.pipelines
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    const connection = await ctx.ready()
+    const metadata = ctx.present('A0')
+    ctx.pendingFrame()(5, metadata)
+    expect(ctx.createReadback).not.toHaveBeenCalled()
+    expect(ctx.sampleFrame).toHaveBeenCalledTimes(1)
+    expect(ctx.logged('avatar_readback backend=canvas2d reason=track_processor_unavailable')).toBe(true)
+    expect(ctx.logged('avatar_readback_stats turn=A0 generation=1 total_presentations=1 cpu_hits=0 duplicate_presentations=0 canvas_fallbacks=1')).toBe(true)
+    connection.stopPlayback()
+    expect(ctx.logged('total_presentations=1 cpu_hits=0 duplicate_presentations=1 canvas_fallbacks=1')).toBe(true)
+  })
+
+  test('preserves a foreign stream attached by the recovery logger', async () => {
+    const ctx = await start()
+    ctx.pair()
+    await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    const foreign = new SyntheticAvatarStream([]) as unknown as MediaStream
+    ctx.log.mockImplementation((...args) => {
+      if (args.includes('avatar_readback backend=canvas2d reason=track_processor_unavailable')) ctx.video.srcObject = foreign
+    })
+    ctx.attach.mockClear()
+    pipeline.fail()
+    expect(ctx.attach.mock.calls).toEqual([[foreign]])
+    expect(ctx.video.srcObject).toBe(foreign)
+    expect(ctx.video.play).not.toHaveBeenCalled()
+  })
+
+  test('reports a rejected recovery play on the connection failure promise', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    const error = new Error('recovery play failed')
+    const failure = expect(connection.failure).rejects.toBe(error)
+    ctx.video.play.mockRejectedValueOnce(error)
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    await failure
+    expect(ctx.logged('avatar_track_pipeline_play_result outcome=rejected')).toBe(true)
+  })
+
+  test('ignores a pipeline failure after a foreign stream takes ownership', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const foreign = new SyntheticAvatarStream([]) as unknown as MediaStream
+    ctx.video.srcObject = foreign
+    const attachCount = ctx.attach.mock.calls.length
+    ctx.pipelines[0].fail()
+    expect(ctx.attach).toHaveBeenCalledTimes(attachCount)
+    expect(ctx.video.play).not.toHaveBeenCalled()
+    expect(ctx.logged('avatar_track_pipeline_restored')).toBe(false)
+    ctx.pipelines[0].retirement.resolve()
+    await connection.dispose()
+    expect(ctx.video.srcObject).toBe(foreign)
+  })
+
+  test('recovery supersedes an in-flight reset of the failed generated stream', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    const resetPlay = deferred<void>()
+    const resetStarted = deferred<void>()
+    ctx.video.play.mockImplementationOnce(() => {
+      resetStarted.resolve()
+      return resetPlay.promise
+    })
+    const resetting = connection.resetAvatarPlayback(new AbortController().signal)
+    await Promise.race([resetStarted.promise, resetting])
+    expect(ctx.video.play).toHaveBeenCalledTimes(1)
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    resetPlay.resolve()
+    await expect(resetting).resolves.toBe(false)
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+  })
+
+  test('ignores a stale recovery play rejection after resetting the restored raw stream', async () => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    const recoveryPlay = deferred<void>()
+    ctx.video.play.mockReturnValueOnce(recoveryPlay.promise)
+    const onFailure = jest.fn()
+    void connection.failure.catch(onFailure)
+    pipeline.fail()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    await expect(connection.resetAvatarPlayback(new AbortController().signal)).resolves.toBe(true)
+    recoveryPlay.reject(new Error('superseded play'))
+    await recoveryPlay.promise.catch(() => {})
+    await flushMicrotasks()
+    expect(ctx.video.srcObject).toBe(pipeline.rawStream)
+    expect(onFailure).not.toHaveBeenCalled()
+    expect(ctx.logged('avatar_track_pipeline_play_result outcome=rejected')).toBe(false)
+  })
+
+  test.each(['current', 'replaced', 'failed'])('dispose joins retirement of the %s pipeline', async status => {
+    const ctx = await start()
+    ctx.pair()
+    const connection = await ctx.ready()
+    const [pipeline] = ctx.pipelines
+    if (status === 'replaced') {
+      ctx.track(liveAvatarTrack('audio'), [])
+      ctx.pipelines[1].retirement.resolve()
+    } else if (status === 'failed') {
+      pipeline.fail()
+    }
+    const retired = connection.dispose()
+    expect(connection.dispose()).toBe(retired)
+    expect(ctx.video.srcObject).toBeNull()
+    if (status !== 'failed') expect(pipeline.source.dispose).toHaveBeenCalledTimes(1)
+    const settled = jest.fn()
+    void Promise.resolve(retired).then(settled)
+    await flushMicrotasks()
+    expect(settled).not.toHaveBeenCalled()
+    pipeline.retirement.resolve()
+    await retired
+    expect(settled).toHaveBeenCalledTimes(1)
   })
 })
