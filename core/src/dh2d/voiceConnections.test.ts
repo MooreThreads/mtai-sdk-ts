@@ -3240,12 +3240,21 @@ describe('voice-client microphone input', () => {
       const { ws } = await connectReady(createConfig({ audioInput: true }), video)
       await prepareMicrophone(ws)
       ws.receive(JSON.stringify({ type: 'capture.start', ...inputIdentity, turn_id: 't1' }))
-      globals.triggerMicrophone(new Float32Array([0, 9, 9, 0.5, 9, 9]))
+      const tone = new Float32Array(4800)
+      for (let index = 0; index < tone.length; index++) {
+        tone[index] = 0.5 * Math.sin((2 * Math.PI * 1000 * index) / 48000)
+      }
+      globals.triggerMicrophone(tone)
       expect(ws.sent.length).toBe(5)
+      const pcm = ws.sent[4] as Uint8Array
       expect(JSON.parse(ws.sent[3])).toEqual({
-        type: 'audio.input.delta', direction: 'input', ...inputIdentity, turn_id: 't1', byte_count: 4,
+        type: 'audio.input.delta', direction: 'input', ...inputIdentity, turn_id: 't1',
+        byte_count: pcm.byteLength,
       })
-      expect(Array.from(ws.sent[4] as Uint8Array)).toEqual([0, 0, 0, 0x40])
+      // 100 ms at 16 kHz, less the anti-alias filter's fixed start-up window.
+      expect(pcm.byteLength).toBeGreaterThan(3000)
+      expect(pcm.byteLength).toBeLessThanOrEqual(3200)
+      expect(pcm.some(byte => byte !== 0)).toBe(true)
     } finally {
       globals.restore()
     }
