@@ -7,14 +7,54 @@ import {
 
 class FakeMediaStream {
   static instances: FakeMediaStream[] = []
-  readonly audioTracks: { stop: jest.Mock }[]
-  constructor() {
-    this.audioTracks = [{ stop: jest.fn() }]
+  readonly audioTracks: { stop: jest.Mock, getSettings?: () => any }[]
+  constructor(track: { stop: jest.Mock, getSettings?: () => any } = { stop: jest.fn() }) {
+    this.audioTracks = [track]
     FakeMediaStream.instances.push(this)
   }
   getAudioTracks() {
     return this.audioTracks
   }
+}
+
+function sine(sampleRate: number, frequency: number, length: number, amplitude: number): Float32Array {
+  const samples = new Float32Array(length)
+  for (let index = 0; index < length; index++) {
+    samples[index] = amplitude * Math.sin((2 * Math.PI * frequency * index) / sampleRate)
+  }
+  return samples
+}
+
+function decodePcm(bytes: Uint8Array): Float32Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const samples = new Float32Array(bytes.byteLength / 2)
+  for (let index = 0; index < samples.length; index++) samples[index] = view.getInt16(index * 2, true) / 32767
+  return samples
+}
+
+/** Single-bin DFT amplitude, ignoring the filter's edge transients. */
+function toneAmplitude(samples: Float32Array, sampleRate: number, frequency: number): number {
+  const trimmed = samples.subarray(1000, samples.length - 1000)
+  const coefficient = 2 * Math.cos((2 * Math.PI * frequency) / sampleRate)
+  let previous = 0
+  let current = 0
+  for (let index = 0; index < trimmed.length; index++) {
+    const next = trimmed[index] + coefficient * current - previous
+    previous = current
+    current = next
+  }
+  const power = current * current + previous * previous - coefficient * current * previous
+  return (2 * Math.sqrt(Math.max(0, power))) / trimmed.length
+}
+
+function concatenate(batches: Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(batches.reduce((total, batch) => total + batch.byteLength, 0))
+  let offset = 0
+  for (const batch of batches) {
+    bytes.set(batch, offset)
+    offset += batch.byteLength
+  }
+  return bytes
 }
 
 class FakeAudioContext {
@@ -104,10 +144,25 @@ describe('encodePcm16Mono', () => {
     expect(Array.from(bytes)).toEqual([0xff, 0x7f, 0x01, 0x80])
   })
 
-  test('linearly resamples to the target rate', () => {
-    const bytes = encodePcm16Mono(new Float32Array([0, 9, 9, 0.5, 9, 9]), 48000)
-    expect(bytes.byteLength).toBe(4)
-    expect(Array.from(bytes)).toEqual([0, 0, 0, 0x40])
+  test('decimation keeps the speech band with its original level', () => {
+    const bytes = encodePcm16Mono(sine(48000, 1000, 48000, 0.5), 48000)
+    const samples = decodePcm(bytes)
+    expect(samples.length).toBe(16000)
+    expect(toneAmplitude(samples, 16000, 1000)).toBeGreaterThan(0.48)
+    expect(toneAmplitude(samples, 16000, 1000)).toBeLessThan(0.52)
+  })
+
+  test('decimation rejects content above the target Nyquist band instead of folding it down', () => {
+    // 10 kHz at 48 kHz input would alias onto 6 kHz at 16 kHz without a
+    // pre-decimation low-pass filter.
+    const samples = decodePcm(encodePcm16Mono(sine(48000, 10000, 48000, 0.5), 48000))
+    expect(toneAmplitude(samples, 16000, 6000)).toBeLessThan(0.005)
+  })
+
+  test('keeps linear interpolation compatibility below the target rate', () => {
+    const bytes = encodePcm16Mono(new Float32Array([0, 0.5, 0.5, 0.5, 0.5, 0.5]), 8000)
+    expect(bytes.byteLength).toBe(22)
+    expect(Array.from(bytes.slice(0, 4))).toEqual([0, 0, 0, 0x20])
   })
 
   test('handles empty batches', () => {
@@ -266,6 +321,118 @@ describe('createVoiceMicrophone', () => {
       expect(FakeAudioContext.instances[0].closed).toBe(true)
     } finally {
       resume.mockRestore()
+      globals.restore()
+    }
+  })
+  test('block-split capture matches one block at 44.1 kHz and keeps the duration', async () => {
+    const globals = stubGlobals({ sampleRate: 44100 })
+    try {
+      const audio = sine(44100, 1000, 44100, 0.5)
+      const whole: Uint8Array[] = []
+      const wholeMic = createVoiceMicrophone({ audioInput: true, onPcm: pcm => whole.push(pcm) })
+      await wholeMic.ready
+      triggerAudio(audio)
+      wholeMic.stop()
+      const split: Uint8Array[] = []
+      const splitMic = createVoiceMicrophone({ audioInput: true, onPcm: pcm => split.push(pcm) })
+      await splitMic.ready
+      for (let offset = 0, size = 999; offset < audio.length; offset += size, size = (size * 7) % 5000 + 17) {
+        triggerAudio(audio.slice(offset, offset + size))
+      }
+      splitMic.stop()
+      const together = concatenate(whole)
+      // The anti-alias window withholds a fixed few-millisecond tail, never a
+      // growing amount: 44.1 kHz -> 16 kHz input duration is preserved.
+      expect(together.byteLength).toBeLessThanOrEqual(16000 * 2)
+      expect(together.byteLength).toBeGreaterThanOrEqual(16000 * 2 - 100)
+      expect(Array.from(concatenate(split))).toEqual(Array.from(together))
+    } finally {
+      globals.restore()
+    }
+  })
+
+  test('rebinding the callback discards the previous filter history and phase', async () => {
+    const globals = stubGlobals({ sampleRate: 48000 })
+    try {
+      const audio = sine(48000, 1000, 4096, 0.5)
+      const before: Uint8Array[] = []
+      const after: Uint8Array[] = []
+      const microphone = createVoiceMicrophone({ audioInput: true, onPcm: pcm => before.push(pcm) })
+      await microphone.ready
+      triggerAudio(audio)
+      microphone.setOnPcm(pcm => after.push(pcm))
+      triggerAudio(audio)
+      microphone.stop()
+      expect(before.length).toBe(1)
+      expect(after.length).toBe(1)
+      expect(Array.from(after[0])).toEqual(Array.from(before[0]))
+    } finally {
+      globals.restore()
+    }
+  })
+
+  test('logs one allowlisted capture settings line for a successful preparation', async () => {
+    const stream = new FakeMediaStream({
+      stop: jest.fn(),
+      getSettings: () => ({
+        echoCancellation: true, autoGainControl: false, noiseSuppression: true,
+        sampleRate: 48000, channelCount: 1,
+        deviceId: 'private-device', groupId: 'private-group', label: 'Private Microphone',
+      }),
+    })
+    const globals = stubGlobals({ sampleRate: 48000, getUserMedia: jest.fn(async () => stream) })
+    const log = jest.fn()
+    try {
+      const microphone = createVoiceMicrophone({
+        audioInput: true, logger: createLogger({ ...console, log }), onPcm: () => undefined,
+      })
+      await microphone.ready
+      expect(log).toHaveBeenCalledTimes(1)
+      const [line] = log.mock.calls[0] as [string]
+      expect(line).toBe('voice microphone capture settings echoCancellation=true autoGainControl=false'
+        + ' noiseSuppression=true sampleRate=48000 channelCount=1'
+        + ' audioContextSampleRate=48000 outputSampleRate=16000')
+      expect(line).not.toMatch(/private/i)
+    } finally {
+      globals.restore()
+    }
+  })
+
+  test('reports unavailable track settings as unknown and still prepares capture', async () => {
+    const globals = stubGlobals({ sampleRate: 48000 })
+    const log = jest.fn()
+    try {
+      const microphone = createVoiceMicrophone({
+        audioInput: true, logger: createLogger({ ...console, log }), onPcm: () => undefined,
+      })
+      await microphone.ready
+      expect(log.mock.calls).toEqual([['voice microphone capture settings'
+        + ' echoCancellation=unknown autoGainControl=unknown noiseSuppression=unknown'
+        + ' sampleRate=unknown channelCount=unknown audioContextSampleRate=48000 outputSampleRate=16000']])
+    } finally {
+      globals.restore()
+    }
+  })
+
+  test('settings or logger failures cannot change capture readiness or cleanup', async () => {
+    const stream = new FakeMediaStream({
+      stop: jest.fn(),
+      getSettings: () => { throw new Error('private settings failure') },
+    })
+    const globals = stubGlobals({ getUserMedia: jest.fn(async () => stream) })
+    const log = jest.fn(() => { throw new Error('private logger failure') })
+    const batches: Uint8Array[] = []
+    try {
+      const microphone = createVoiceMicrophone({
+        audioInput: true, logger: createLogger({ ...console, log }), onPcm: pcm => batches.push(pcm),
+      })
+      await expect(microphone.ready).resolves.toBeUndefined()
+      triggerAudio(new Float32Array([0, 0.5]))
+      expect(batches.length).toBe(1)
+      microphone.stop()
+      expect(stream.audioTracks[0].stop).toHaveBeenCalled()
+      expect(FakeAudioContext.instances[0].closed).toBe(true)
+    } finally {
       globals.restore()
     }
   })
