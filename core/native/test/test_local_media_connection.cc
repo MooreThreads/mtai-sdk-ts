@@ -14,14 +14,14 @@ extern "C" int __wrap_clock_gettime(clockid_t clock,timespec* value) {
 }
 uint64_t monotonic(){timespec t{};assert(clock_gettime(CLOCK_MONOTONIC,&t)==0);return uint64_t(t.tv_sec)*1000000000+uint64_t(t.tv_nsec);}
 Target target{"session","generation","attachment"};
-Layout layout(){Layout p;p.allocation=7;p.width=4;p.height=4;p.fourcc=0x34324241;p.stride=16;p.extent=64;p.row_origin=1;p.color_space=1;p.sample_rate=16000;p.channels=1;p.sample_format=1;return p;}
+Layout layout(uint64_t allocation=7){Layout p;p.allocation=allocation;p.width=4;p.height=4;p.fourcc=0x34324241;p.stride=16;p.extent=64;p.row_origin=1;p.color_space=1;p.sample_rate=16000;p.channels=1;p.sample_format=1;return p;}
 void cycle(bool reentrant,bool callback_failure,bool early_eof) {
   uv_loop_t loop;assert(uv_loop_init(&loop)==0);int pair[2];assert(socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair)==0);
   Seqpacket producer{Descriptor(pair[0])};Descriptor allocation(memfd_create("uv-owner",MFD_CLOEXEC));assert(ftruncate(allocation.get(),64)==0);
   Descriptor imported;std::shared_ptr<LocalConnection> connection;
   int accepted=0,attached=0,eligible=0,eos=0,failed=0,closed=0;uint64_t first_due=0;
   ConnectionEvents events;
-  events.layout=[&](Layout value,Descriptor fd){assert(value.allocation==7);imported=std::move(fd);++accepted;};
+  events.layout=[&](Layout value,Descriptor fd){assert(value.allocation==7 || value.allocation==8);imported=std::move(fd);++accepted;};
   events.attached=[&]{++attached;};
   events.eligible=[&](ResolvedFrame frame){
     ++eligible;assert(monotonic()>=frame.phase.deadline_ns);assert(frame.state.turn=="A1");
@@ -45,6 +45,10 @@ void cycle(bool reentrant,bool callback_failure,bool early_eof) {
   assert(producer.send({target,layout()},allocation.get()));
   uv_run(&loop,UV_RUN_NOWAIT);assert(accepted==1 && attached==0 && eligible==0);
   assert(producer.receive().status==ReceiveResult::Status::would_block); // no speculative READY
+  assert(producer.send({target,layout(8)},allocation.get()));
+  uv_run(&loop,UV_RUN_NOWAIT);assert(accepted==2);
+  connection->accept_layout(8);
+  assert(producer.receive().value);
   connection->accept_layout(7);
   auto ready=producer.receive();assert(ready.value && std::holds_alternative<Ready>(ready.value->record.payload));
   assert(producer.send({target,Attached{7}}));
@@ -56,7 +60,7 @@ void cycle(bool reentrant,bool callback_failure,bool early_eof) {
     uv_run(&loop,UV_RUN_NOWAIT);assert(eligible==1);
     if(!reentrant && !callback_failure) {
       assert(producer.receive().status==ReceiveResult::Status::would_block);
-      assert(producer.send({target,Frame{2,7,10,0,1,1,{1,2}}}));
+      assert(producer.send({target,Frame{2,8,10,0,1,1,{1,2}}}));
       assert(producer.send({target,Eos{2,2}}));
       producer.close();uv_run(&loop,UV_RUN_DEFAULT);
       assert(eligible==2 && eos==1 && failed==0 && closed==1);
@@ -90,13 +94,13 @@ void failure_while_waiting() {
   uv_loop_t loop;assert(uv_loop_init(&loop)==0);int pair[2];assert(socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair)==0);
   Seqpacket producer{Descriptor(pair[0])};Descriptor fd(memfd_create("control-wait",MFD_CLOEXEC));assert(ftruncate(fd.get(),64)==0);
   std::shared_ptr<LocalConnection> connection;int eligible=0,failed=0,closed=0;
-  ConnectionEvents events;events.layout=[&](Layout p,Descriptor){connection->accept_layout(p.allocation);};
+  ConnectionEvents events;unsigned layouts=0;events.layout=[&](Layout,Descriptor){if(++layouts==2){connection->accept_layout(7);connection->accept_layout(8);}};
   events.eligible=[&](ResolvedFrame){++eligible;};events.failure=[&](std::string){++failed;};events.closed=[&]{++closed;};
   connection=LocalConnection::open(&loop,Descriptor(pair[1]),target,std::move(events));assert(producer.receive().value);
-  assert(producer.send({target,layout()},fd.get()));uv_run(&loop,UV_RUN_NOWAIT);assert(producer.receive().value);
+  assert(producer.send({target,layout()},fd.get()));assert(producer.send({target,layout(8)},fd.get()));uv_run(&loop,UV_RUN_NOWAIT);assert(producer.receive().value);assert(producer.receive().value);
   assert(producer.send({target,Attached{7}}));assert(producer.send({target,OutputState{1,true,{},true}}));
   assert(producer.send({target,Frame{1,7,1,0,0,0,{}}}));uv_run(&loop,UV_RUN_NOWAIT);assert(eligible==1);
-  assert(producer.send({target,Frame{2,7,2,0,0,0,{}}}));assert(producer.send({target,Failure{9,"terminal while gated"}}));
+  assert(producer.send({target,Frame{2,8,2,0,0,0,{}}}));assert(producer.send({target,Failure{9,"terminal while gated"}}));
   uv_run(&loop,UV_RUN_DEFAULT);assert(eligible==1 && failed==1 && closed==1);connection.reset();assert(uv_loop_close(&loop)==0);
   controlled_clock=false;
 }
@@ -106,15 +110,15 @@ void eos_with_backpressured_controls() {
   int small=4096;assert(setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&small,sizeof(small))==0);
   Seqpacket producer{Descriptor(pair[0])};Descriptor fd(memfd_create("eos-write",MFD_CLOEXEC));assert(ftruncate(fd.get(),64)==0);
   std::shared_ptr<LocalConnection> connection;int eligible=0,eos=0,failed=0,closed=0;
-  ConnectionEvents events;events.layout=[&](Layout p,Descriptor){connection->accept_layout(p.allocation);};
+  ConnectionEvents events;unsigned layouts=0;events.layout=[&](Layout,Descriptor){if(++layouts==2){connection->accept_layout(7);connection->accept_layout(8);}};
   events.eligible=[&](ResolvedFrame frame){++eligible;assert(monotonic()>=frame.phase.deadline_ns);};
   events.eos=[&]{++eos;assert(eligible==2);connection->close();};
   events.failure=[&](std::string){++failed;};events.closed=[&]{++closed;};
   connection=LocalConnection::open(&loop,Descriptor(pair[1]),target,std::move(events));assert(producer.receive().value);
-  assert(producer.send({target,layout()},fd.get()));uv_run(&loop,UV_RUN_NOWAIT);assert(producer.receive().value);
+  assert(producer.send({target,layout()},fd.get()));assert(producer.send({target,layout(8)},fd.get()));uv_run(&loop,UV_RUN_NOWAIT);assert(producer.receive().value);assert(producer.receive().value);
   assert(producer.send({target,Attached{7}}));assert(producer.send({target,OutputState{1,true,{},true}}));
   assert(producer.send({target,Frame{1,7,1,0,0,0,{}}}));uv_run(&loop,UV_RUN_NOWAIT);assert(eligible==1);
-  assert(producer.send({target,Frame{2,7,2,0,0,0,{}}}));assert(producer.send({target,Eos{2,0}}));
+  assert(producer.send({target,Frame{2,8,2,0,0,0,{}}}));assert(producer.send({target,Eos{2,0}}));
   uv_run(&loop,UV_RUN_NOWAIT);assert(eligible==1 && eos==0);
   for(unsigned i=0;i<64;i++)connection->send_control({target,Failure{i,std::string(1024,'q')}});
   unsigned received=0;

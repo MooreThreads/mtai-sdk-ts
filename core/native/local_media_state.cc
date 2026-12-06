@@ -17,6 +17,13 @@ void validate_layout(const Layout& p) {
   require(p.stride>=row && p.offset<=p.extent && row<=p.extent-p.offset,"image does not fit allocation");
   require(uint64_t(p.height-1)<=(p.extent-p.offset-row)/p.stride,"image does not fit allocation");
 }
+void validate_layout_pair(const Layout& a,const Layout& b) {
+  validate_layout(a);validate_layout(b);
+  require(a.allocation!=b.allocation && a.width==b.width && a.height==b.height
+    && a.fourcc==b.fourcc && a.row_origin==b.row_origin && a.color_space==b.color_space
+    && a.sample_rate==b.sample_rate && a.channels==b.channels && a.sample_format==b.sample_format,
+    "incompatible allocation pair");
+}
 void validate_allocation(const Layout& p,int descriptor) {
   validate_layout(p);struct stat info{};
   if(fstat(descriptor,&info))throw std::system_error(errno,std::generic_category(),"allocation fstat");
@@ -29,10 +36,14 @@ std::optional<ResolvedFrame> OutputResolver::accept(Record record,uint64_t recei
   if(!(record.target==target_))return {};
   require(!ended_,"attachment has ended");
   if(auto* p=std::get_if<Layout>(&record.payload)) {
-    require(!layout_,"duplicate layout");validate_layout(*p);layout_=*p;return {};
+    require(!attached_ && layouts_.size()<2 && !layouts_.count(p->allocation),"duplicate or extra layout");
+    validate_layout(*p);
+    if(layouts_.empty())canonical_=p->allocation;
+    else validate_layout_pair(layouts_.begin()->second,*p);
+    layouts_.emplace(p->allocation,*p);return {};
   }
   if(auto* p=std::get_if<Attached>(&record.payload)) {
-    require(layout_ && !attached_ && p->allocation==layout_->allocation,"unmatched attachment");attached_=true;return {};
+    require(layouts_.size()==2 && !attached_ && p->allocation==canonical_,"unmatched attachment");attached_=true;return {};
   }
   if(auto* p=std::get_if<OutputState>(&record.payload)) {
     require(attached_,"state before attachment");
@@ -41,9 +52,9 @@ std::optional<ResolvedFrame> OutputResolver::accept(Record record,uint64_t recei
     pending_.emplace(p->effective_frame,EffectiveState{std::move(p->turn),p->audio_active});last_state_=p->effective_frame;return {};
   }
   if(auto* p=std::get_if<Frame>(&record.payload)) {
-    require(layout_ && attached_ && p->allocation==layout_->allocation,"frame before matching attachment");
+    require(attached_ && layouts_.count(p->allocation),"frame before matching attachment");
     require(sequence_!=maximum && p->sequence==sequence_+1 && p->sample_start==samples_,"noncontiguous frame/sample identity");
-    uint64_t bytes_per_frame=uint64_t(layout_->channels)*2;
+    uint64_t bytes_per_frame=uint64_t(layouts_.at(p->allocation).channels)*2;
     require(p->sample_count<=maximum/bytes_per_frame && p->pcm.size()==p->sample_count*bytes_per_frame,"PCM format/count mismatch");
     require(p->sample_count<=maximum-samples_,"sample cursor representation overflow");
     auto found=pending_.find(p->sequence);

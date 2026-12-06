@@ -11,14 +11,20 @@
 #include <cstdlib>
 using namespace mtai::avatar;
 namespace {
-struct Peer {Seqpacket transport;Descriptor memory;explicit Peer(Descriptor fd):transport(std::move(fd)),memory(memfd_create("node-connection",MFD_CLOEXEC)){if(memory.get()<0 || ftruncate(memory.get(),64))throw std::runtime_error("fixture allocation");if(pwrite(memory.get(),"rgba",4,0)!=4)throw std::runtime_error("fixture write");}};
+struct Peer {
+  Seqpacket transport;Descriptor memory,second;
+  explicit Peer(Descriptor fd):transport(std::move(fd)),memory(memfd_create("node-connection-A",MFD_CLOEXEC)),second(memfd_create("node-connection-B",MFD_CLOEXEC)) {
+    if(memory.get()<0 || second.get()<0 || ftruncate(memory.get(),64) || ftruncate(second.get(),64))throw std::runtime_error("fixture allocation");
+    if(pwrite(memory.get(),"rgba",4,0)!=4 || pwrite(second.get(),"ARGB",4,0)!=4)throw std::runtime_error("fixture write");
+  }
+};
 void check(napi_status status){if(status!=napi_ok)throw std::runtime_error("fixture NAPI");}
 void prop(napi_env env,napi_value object,const char* key,napi_value value){check(napi_set_named_property(env,object,key,value));}
 Peer* peer(napi_env env,napi_callback_info info,size_t& count,napi_value* args){napi_value self;check(napi_get_cb_info(env,info,&count,args,&self,nullptr));void* raw;check(napi_unwrap(env,self,&raw));return static_cast<Peer*>(raw);}
 napi_value undef(napi_env env){napi_value v;check(napi_get_undefined(env,&v));return v;}
 Record wire(napi_env env,napi_value value){void* data;size_t size;check(napi_get_buffer_info(env,value,&data,&size));std::vector<uint8_t> bytes(size);if(size)std::memcpy(bytes.data(),data,size);return decode(bytes);}
 template<class F> napi_value guard(napi_env env,F f){try{return f();}catch(const std::exception& e){napi_throw_error(env,nullptr,e.what());return nullptr;}}
-napi_value send(napi_env env,napi_callback_info info){return guard(env,[&]{size_t count=1;napi_value args[1];auto* self=peer(env,info,count,args);auto record=wire(env,args[0]);if(!self->transport.send(record,std::holds_alternative<Layout>(record.payload)?self->memory.get():-1))throw std::runtime_error("fixture would block");return undef(env);});}
+napi_value send(napi_env env,napi_callback_info info){return guard(env,[&]{size_t count=1;napi_value args[1];auto* self=peer(env,info,count,args);auto record=wire(env,args[0]);int descriptor=-1;if(auto* layout=std::get_if<Layout>(&record.payload))descriptor=layout->allocation==8?self->second.get():self->memory.get();if(!self->transport.send(record,descriptor))throw std::runtime_error("fixture would block");return undef(env);});}
 napi_value receive(napi_env env,napi_callback_info info){return guard(env,[&]{size_t count=0;auto* self=peer(env,info,count,nullptr);auto incoming=self->transport.receive();if(!incoming.value)return undef(env);auto bytes=encode(incoming.value->record);napi_value value;check(napi_create_buffer_copy(env,bytes.size(),bytes.data(),nullptr,&value));return value;});}
 napi_value close(napi_env env,napi_callback_info info){return guard(env,[&]{size_t count=0;auto* self=peer(env,info,count,nullptr);self->transport.close();return undef(env);});}
 napi_value fd_content(napi_env env,napi_callback_info info){return guard(env,[&]{size_t count=1;napi_value args[1];check(napi_get_cb_info(env,info,&count,args,nullptr,nullptr));int32_t fd;check(napi_get_value_int32(env,args[0],&fd));char bytes[4];napi_value result;

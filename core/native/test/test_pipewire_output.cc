@@ -47,12 +47,12 @@ struct pw_thread_loop {
 };
 struct pw_stream {
   pw_thread_loop* owner;const pw_stream_events* events;void* data;
-  uint8_t bytes[12]{};spa_chunk chunk{};spa_data plane{};spa_buffer spa{};pw_buffer buffer{};
+  uint8_t bytes[16]{};spa_chunk chunk{};spa_data plane{};spa_buffer spa{};pw_buffer buffer{};
   bool dequeuable=false,buffer_added=false;
 };
 namespace {
 std::mutex setup_mutex;std::condition_variable setup_changed;
-pw_stream* current=nullptr;bool connected=false,hold_buffer=false,bad_format=false,hold_pause=false,hold_drain=false;
+pw_stream* current=nullptr;bool connected=false,hold_buffer=false,bad_format=false,bad_position=false,hold_pause=false,hold_drain=false;
 unsigned barrier_count=0,flushes=0,drains=0,destroys=0,stops=0;std::atomic<unsigned> notifications{0};
 std::atomic<bool> pause_requested{false},drain_requested{false};bool fail_disconnect=false;
 unsigned invalid_media=0;bool unusable_buffer=false;
@@ -88,7 +88,7 @@ size_t process(pw_stream* stream,uint64_t requested) {
   {std::lock_guard<std::mutex> lock(rt_mutex);stream->buffer.requested=requested;stream->dequeuable=true;in_process=true;stream->events->process(stream->data);in_process=false;}
   pump(stream);return stream->chunk.size;
 }
-void reset() {std::lock_guard<std::mutex> lock(setup_mutex);current=nullptr;connected=false;hold_buffer=false;bad_format=false;hold_pause=false;hold_drain=false;barrier_count=flushes=drains=destroys=stops=0;notifications=0;pause_requested=false;drain_requested=false;fail_disconnect=false;invalid_media=0;unusable_buffer=false;queued_chunk_size=queued_chunk_offset=0;disconnect_attempts=0;disconnect_first_only=false;}
+void reset() {std::lock_guard<std::mutex> lock(setup_mutex);current=nullptr;connected=false;hold_buffer=false;bad_format=false;bad_position=false;hold_pause=false;hold_drain=false;barrier_count=flushes=drains=destroys=stops=0;notifications=0;pause_requested=false;drain_requested=false;fail_disconnect=false;invalid_media=0;unusable_buffer=false;queued_chunk_size=queued_chunk_offset=0;disconnect_attempts=0;disconnect_first_only=false;}
 Target target{"session","generation","attachment"};
 Layout layout(){Layout p;p.allocation=7;p.width=4;p.height=4;p.fourcc=0x34324241;p.stride=16;p.extent=64;p.row_origin=1;p.color_space=1;p.sample_rate=16000;p.channels=1;p.sample_format=1;return p;}
 ResolvedFrame frame(uint64_t sequence,const std::string& turn,std::vector<uint8_t> pcm){auto count=pcm.size()/2;return {target,Frame{sequence,7,sequence,0,0,count,std::move(pcm)},EffectiveState{turn,true},PhaseDecision{}};}
@@ -130,8 +130,13 @@ pw_stream* pw_stream_new_simple(pw_loop* loop,const char*,pw_properties* props,c
 int pw_stream_connect(pw_stream* stream,pw_direction direction,uint32_t id,pw_stream_flags flags,const spa_pod** params,uint32_t count){
   assert(direction==PW_DIRECTION_OUTPUT && id==PW_ID_ANY);
   assert(flags==(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS));assert(count==1);
-  spa_audio_info_raw info{};assert(spa_format_audio_raw_parse(params[0],&info)>=0);assert(info.format==SPA_AUDIO_FORMAT_S16_LE && info.rate==16000 && info.channels==1);
-  uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));if(bad_format)info.rate=48000;
+  spa_audio_info_raw info{};assert(spa_format_audio_raw_parse(params[0],&info)>=0);
+  assert(info.format==SPA_AUDIO_FORMAT_S16_LE && info.rate==16000 && info.channels==2
+    && !(info.flags & SPA_AUDIO_FLAG_UNPOSITIONED)
+    && info.position[0]==SPA_AUDIO_CHANNEL_FL && info.position[1]==SPA_AUDIO_CHANNEL_FR);
+  uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));
+  if(bad_format)info.rate=48000;
+  if(bad_position){info.flags=SPA_AUDIO_FLAG_UNPOSITIONED;info.position[0]=0;info.position[1]=0;}
   auto* negotiated=spa_format_audio_raw_build(&builder,SPA_PARAM_Format,&info);
   if(invalid_media) {
     auto* property=spa_pod_find_prop(negotiated,nullptr,invalid_media==1?SPA_FORMAT_mediaType:SPA_FORMAT_mediaSubtype);
@@ -164,18 +169,19 @@ void acceptance_and_output(){
   {std::unique_lock<std::mutex> lock(setup_mutex);setup_changed.wait(lock,[]{return connected;});}
   assert(!ready);{std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);add_buffer(current);}worker.join();assert(ready);
   output.submit(frame(1,"A1",{1,2,3,4,5,6}));output.submit(frame(2,"B2",{7,8,9,10}));
-  assert(process(current,2)==4);assert(std::memcmp(current->bytes,"\1\2\3\4",4)==0);output.stop(target,"A1");assert(flushes==1);
-  assert(process(current,1)==2);assert(current->bytes[0]==7 && current->bytes[1]==8);
+  assert(process(current,2)==8);assert(current->chunk.stride==4 && current->buffer.size==2);assert(std::memcmp(current->bytes,"\1\2\1\2\3\4\3\4",8)==0);output.stop(target,"A1");assert(flushes==1);
+  assert(process(current,1)==4);assert(std::memcmp(current->bytes,"\7\10\7\10",4)==0);
   output.stop(target,"A1");assert(flushes==1); // B already downstream forbids global flush
-  assert(process(current,0)==2);assert(current->bytes[0]==9 && current->bytes[1]==10);
+  assert(process(current,0)==4);assert(std::memcmp(current->bytes,"\11\12\11\12",4)==0);
   auto complete=output.collect();assert(complete.size()==2 && complete[0].disposition==PcmDisposition::cancelled && complete[1].identity.turn=="B2");
   output.end_and_drain();assert(drains==1 && barrier_count>0);output.close();output.close();assert(destroys==1 && stops==1);
 }
-void failed_format(){reset();bad_format=true;PipewireOutput output(target,layout(),notify,nullptr);bool failed=false;try{output.open();}catch(const std::exception&){failed=true;}assert(failed);output.close();assert(destroys==1 && stops==1);}
+void failed_format(){reset();bad_format=true;PipewireOutput output(target,layout(),notify,nullptr);bool failed=false;try{output.open();}catch(const std::exception&){failed=true;}assert(failed);output.close();assert(destroys==1 && stops==1);
+  reset();bad_position=true;PipewireOutput unpositioned(target,layout(),notify,nullptr);failed=false;try{unpositioned.open();}catch(const std::exception&){failed=true;}assert(failed);unpositioned.close();assert(destroys==1 && stops==1);}
 void delayed_pause_and_drain(){
   reset();PipewireOutput output(target,layout(),notify,nullptr);output.open();
   {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);current->events->state_changed(current->data,PW_STREAM_STATE_PAUSED,PW_STREAM_STATE_STREAMING,nullptr);}
-  output.submit(frame(1,"A1",{1,2,3,4}));assert(process(current,1)==2);
+  output.submit(frame(1,"A1",{1,2,3,4}));assert(process(current,1)==4);
   hold_pause=true;std::atomic<bool> stopped{false};
   std::thread stopping([&]{output.stop(target,"A1");stopped=true;});
   while(!pause_requested.load())std::this_thread::yield();
@@ -184,8 +190,8 @@ void delayed_pause_and_drain(){
   stopping.join();assert(stopped && flushes==1);
   output.submit(frame(2,"B2",{5,6,7,8}));hold_drain=true;std::atomic<bool> finished{false};
   std::thread draining([&]{output.end_and_drain();finished=true;});
-  assert(process(current,1)==2);assert(!drain_requested && !finished);
-  assert(process(current,1)==2);
+  assert(process(current,1)==4);assert(!drain_requested && !finished);
+  assert(process(current,1)==4);
   while(!drain_requested.load())std::this_thread::yield();
   assert(!finished);
   {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);current->events->drained(current->data);}
@@ -285,7 +291,7 @@ void async_stop_during_eos(bool downstream,bool protect){
   if(downstream){
     PipewireOutput output(target,layout(),notify,nullptr);output.open();output.submit(frame(1,"A1",{1,2,3,4}));
     if(protect){auto other=frame(2,"B2",{5,6});other.state.turn=std::nullopt;output.submit(std::move(other));}
-    output.begin_end();assert(process(current,6)==(protect?6u:4u));assert(!output.advance_drain());
+    output.begin_end();assert(process(current,6)==(protect?12u:8u));assert(!output.advance_drain());
     output.stop(target,"A1");assert(flushes==(protect?0u:1u));
     assert(!output.advance_drain());
     {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);hold_drain=false;current->events->drained(current->data);}
@@ -303,7 +309,7 @@ void async_stop_during_eos(bool downstream,bool protect){
   while(!ready)uv_run(&loop,UV_RUN_ONCE);
   output->stop(target,"A1");
   while(cancelled==0){pump(current);uv_run(&loop,UV_RUN_NOWAIT);}
-  if(protect){assert(process(current,1)==2);assert(current->bytes[0]==5 && current->bytes[1]==6);}
+  if(protect){assert(process(current,1)==4);assert(std::memcmp(current->bytes,"\5\6\5\6",4)==0);}
   while(drained_events==0){pump(current);uv_run(&loop,UV_RUN_NOWAIT);}
   output->close();uv_run(&loop,UV_RUN_DEFAULT);
   assert(closed==1 && drained_events==1 && flushes==1);output.reset();assert(uv_loop_close(&loop)==0);
@@ -352,7 +358,7 @@ void async_command_custody(){
   processing=std::thread([&]{while(!pause_requested.load())std::this_thread::yield();uv_async_send(&progress);
     // Drive actual callbacks until B is submitted; processing emits completion
     // notifications through production worker and uv result delivery.
-    while(true){bool copied;{std::lock_guard<std::mutex> lock(rt_mutex);current->buffer.requested=2;current->dequeuable=true;in_process=true;current->events->process(current->data);in_process=false;copied=current->chunk.size==4;if(copied)assert(std::memcmp(current->bytes,"\5\6\7\10",4)==0);}
+    while(true){bool copied;{std::lock_guard<std::mutex> lock(rt_mutex);current->buffer.requested=2;current->dequeuable=true;in_process=true;current->events->process(current->data);in_process=false;copied=current->chunk.size==8;if(copied)assert(std::memcmp(current->bytes,"\5\6\5\6\7\10\7\10",8)==0);}
       if(copied){pump(current);break;}std::this_thread::yield();}
   });
   uv_run(&loop,UV_RUN_DEFAULT);assert(!processing.joinable());assert(completions==2 && closed==1 && flushes==1);output.reset();assert(uv_loop_close(&loop)==0);
@@ -417,7 +423,13 @@ void async_explicit_close_before_operation_failure_delivery(){
 }
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
 extern "C" void mtai_install_fixture(napi_env env,napi_value exports){
-  napi_value fault,attempts,thread_fault;
+  napi_value fault,attempts,thread_fault,consume;
+  napi_create_function(env,"consume",NAPI_AUTO_LENGTH,[](napi_env e,napi_callback_info)->napi_value {
+    // Test device consumes the real adapter callback. No native borrowing or
+    // inspection hook is added to production playback.
+    size_t bytes=process(current,0);napi_value result;
+    napi_create_buffer_copy(e,bytes,current->bytes,nullptr,&result);return result;
+  },nullptr,&consume);napi_set_named_property(env,exports,"testConsume",consume);
   napi_create_function(env,"fault",NAPI_AUTO_LENGTH,[](napi_env e,napi_callback_info info)->napi_value {
     size_t count=1;napi_value args[1];napi_get_cb_info(e,info,&count,args,nullptr,nullptr);int32_t site=-1;napi_get_value_int32(e,args[0],&site);fail_allocation=site;
     napi_value result;napi_get_undefined(e,&result);return result;

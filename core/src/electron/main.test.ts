@@ -18,13 +18,21 @@ function fixture(playbackFailure?: Error){
  const ports:MainPorts={ipcMain:{handle:(channel,handler)=>{controlsIpc.set(channel,handler)},removeHandler:channel=>{controlsIpc.delete(channel)},on:(channel,handler)=>{handlers.set(channel,handler)},removeListener:channel=>{handlers.delete(channel)}},sharedTexture:{importSharedTexture:options=>({release:()=>options.allReferencesReleased()}),sendSharedTexture:async(_options,message)=>{controls.push(message)}}}
  const host=installAvatarHost(window,{socketPath:'/trusted',nativeAddonPath:'/unused'},ports,native)
  const ipc=(channel:string,value:unknown,trusted=true)=>handlers.get(channel)?.({sender:trusted?contents:{},senderFrame:contents.mainFrame},value)
- return {host,controlsIpc,contents,handlers,sent,controls,connection,playback,release,ipc,windowHandlers,receive:(event:ConnectionEvent)=>receive(event),audio:()=>audio({type:'audioReady'})}
+ const announce=(event:ConnectionEvent)=>{
+  receive(event)
+  if(event.type==='layout')receive({...event,wire:encodeLocalMedia({...layout,allocation:8n}),fd:44})
+ }
+ const acceptBoth=async()=>{
+  ipc(avatarChannels.accepted,{target,allocation:7n});await tick()
+  ipc(avatarChannels.accepted,{target,allocation:8n});await tick()
+ }
+ return {host,controlsIpc,contents,handlers,sent,controls,connection,playback,release,ipc,windowHandlers,receive:announce,acceptBoth,audio:()=>audio({type:'audioReady'})}
 }
 it('closed window never sends to destroyed contents and removes host registrations after joined retirement',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow();await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await tick()
  f.contents.send.mockImplementation(()=>{throw Error('Object has been destroyed')})
  expect(()=>f.windowHandlers.get('closed')!()).not.toThrow();await failure;await tick();await f.host.dispose()
- expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1);expect(f.controlsIpc.size).toBe(0);expect(f.handlers.size).toBe(0)
+ expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(2);expect(f.controlsIpc.size).toBe(0);expect(f.handlers.size).toBe(0)
  const replacement=fixture();expect(replacement.controlsIpc.has('mtai:avatar:control')).toBe(true);await replacement.host.dispose()
 })
 
@@ -41,21 +49,29 @@ it('authenticates main-frame preparation/submission and resolves only selected A
  const attaching=f.host.attach(attachment).then(()=>{ready=true});await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});f.audio()
  f.ipc(avatarChannels.prepared,{target},false);await tick();expect(f.controls).toEqual([])
  f.ipc(avatarChannels.prepared,{target});await tick();expect(f.controls[0].identity.sequence).toBe(0n)
- f.ipc(avatarChannels.accepted,{target:{...target,generation:'stale'}});await tick();expect(f.connection.acceptLayout).not.toHaveBeenCalled()
- f.ipc(avatarChannels.accepted,{target});await tick();expect(f.connection.acceptLayout).toHaveBeenCalledWith(7n);expect(ready).toBe(false)
+ f.ipc(avatarChannels.accepted,{target:{...target,generation:'stale'},allocation:7n});await tick();expect(f.connection.acceptLayout).not.toHaveBeenCalled()
+ f.ipc(avatarChannels.accepted,{target,allocation:7n});await tick()
+ // B now awaits its own authenticated acceptance; A/unknown/untrusted cannot
+ // satisfy it or allow either native READY.
+ f.ipc(avatarChannels.accepted,{target,allocation:7n})
+ f.ipc(avatarChannels.accepted,{target,allocation:99n})
+ f.ipc(avatarChannels.accepted,{target,allocation:8n},false)
+ await tick();expect(f.connection.acceptLayout).not.toHaveBeenCalled()
+ f.ipc(avatarChannels.accepted,{target,allocation:8n});await tick()
+ expect(f.connection.acceptLayout).toHaveBeenCalledWith(7n);expect(f.connection.acceptLayout).toHaveBeenCalledWith(8n);expect(ready).toBe(false)
  f.receive({type:'attached'});await attaching
  f.receive({type:'eligible',frame:encodeLocalMedia({kind:'frame',target,sequence:1n,allocation:7n,rendererFrame:1n,producedNs:0n,sampleStart:0n,sampleCount:0n,pcm:new Uint8Array()}),state:encodeLocalMedia({kind:'state',target,effectiveFrame:1n,snapshot:true,turnId:'A1',audioActive:true}),originNs:1n,revision:0n});await tick()
- const message:TextureMessage=f.controls[1];f.ipc(avatarChannels.submitted,{identity:message.identity,ok:true},false);expect(events).toEqual([])
+ const message:TextureMessage=f.controls[2];f.ipc(avatarChannels.submitted,{identity:message.identity,ok:true},false);expect(events).toEqual([])
  f.ipc(avatarChannels.submitted,{identity:message.identity,ok:true});expect(events[0]).toMatchObject({type:'frameApplied',sequence:1n});expect(f.connection.sendControl).toHaveBeenCalledTimes(1)
- const disposal=f.host.dispose();await tick();expect(f.release).not.toHaveBeenCalled();f.ipc(avatarChannels.retired,{target});await disposal;expect(f.release).toHaveBeenCalledTimes(1);expect(f.handlers.size).toBe(0)
+ const disposal=f.host.dispose();await tick();expect(f.release).not.toHaveBeenCalled();f.ipc(avatarChannels.retired,{target});await disposal;expect(f.release).toHaveBeenCalledTimes(2);expect(f.handlers.size).toBe(0)
 })
 it('navigation during delayed audio acceptance fences the old document and joins without an impossible receiver ack',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow();await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await tick();f.ipc(avatarChannels.prepared,{target});await tick()
- f.windowHandlers.get('did-start-navigation')!(null,'file:///replacement',false,true);await failure;await tick();f.audio();await tick();await f.host.dispose();expect(f.connection.acceptLayout).not.toHaveBeenCalled();expect(f.release).toHaveBeenCalledTimes(1)
+ f.windowHandlers.get('did-start-navigation')!(null,'file:///replacement',false,true);await failure;await tick();f.audio();await tick();await f.host.dispose();expect(f.connection.acceptLayout).not.toHaveBeenCalled();expect(f.release).toHaveBeenCalledTimes(2)
 })
 it('bridge disposal while window survives cancels preparation and does not wait for a removed retire listener',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow();await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await tick()
- f.ipc(avatarChannels.disposed,{});await failure;await tick();await f.host.dispose();expect(f.release).toHaveBeenCalledTimes(1)
+ f.ipc(avatarChannels.disposed,{});await failure;await tick();await f.host.dispose();expect(f.release).toHaveBeenCalledTimes(2)
 })
 
 it('load completion does not erase a preload failure or wait for a missing receiver',async()=>{
@@ -66,7 +82,7 @@ it('load completion does not erase a preload failure or wait for a missing recei
  await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await failure;await f.host.dispose()
  expect(f.sent.some(([channel])=>channel===avatarChannels.prepare)).toBe(false)
  expect(f.connection.acceptLayout).not.toHaveBeenCalled()
- expect(f.playback.close).toHaveBeenCalledTimes(1);expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1)
+ expect(f.playback.close).toHaveBeenCalledTimes(1);expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(2)
 })
 it('a genuinely new document can prepare afresh after a previous preload failure',async()=>{
  const f=fixture()
@@ -75,7 +91,7 @@ it('a genuinely new document can prepare afresh after a previous preload failure
  const challenge=f.sent.find(([channel])=>channel===avatarChannels.bridgeChallenge)![1];f.ipc(avatarChannels.bridgeReady,challenge)
  const attaching=f.host.attach(attachment);await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});f.audio();await tick()
  expect(f.sent.some(([channel])=>channel===avatarChannels.prepare)).toBe(true)
- f.ipc(avatarChannels.prepared,{target});await tick();f.ipc(avatarChannels.accepted,{target});await tick();f.receive({type:'attached'});await attaching
+ f.ipc(avatarChannels.prepared,{target});await tick();await f.acceptBoth();f.receive({type:'attached'});await attaching
  const disposal=f.host.dispose();await tick();f.ipc(avatarChannels.retired,{target});await disposal
 })
 
@@ -89,7 +105,7 @@ it('current bridge readiness unblocks preparation before full load and rejects o
  const token=f.sent.find(([channel])=>channel===avatarChannels.bridgeChallenge)![1]
  f.ipc(avatarChannels.bridgeReady,'old-document');await tick();expect(f.sent.some(([channel])=>channel===avatarChannels.prepare)).toBe(false)
  f.ipc(avatarChannels.bridgeReady,token);await tick();expect(f.sent.some(([channel])=>channel===avatarChannels.prepare)).toBe(true)
- f.ipc(avatarChannels.prepared,{target});await tick();f.ipc(avatarChannels.accepted,{target});await tick();f.receive({type:'attached'});await attaching
+ f.ipc(avatarChannels.prepared,{target});await tick();await f.acceptBoth();f.receive({type:'attached'});await attaching
  const closing=f.host.dispose();await tick();f.ipc(avatarChannels.retired,{target});await closing
 })
 it('synchronous native playback construction failure rejects attachment and joins without an unhandled audio rejection',async()=>{
@@ -99,7 +115,7 @@ it('synchronous native playback construction failure rejects attachment and join
  // Give unhandled-rejection reporting a full event-loop turn, without adding a
  // timeout or altering the runtime's lifecycle.
  await new Promise<void>(resolve=>setImmediate(resolve))
- expect(f.connection.acceptLayout).not.toHaveBeenCalled();expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1)
+ expect(f.connection.acceptLayout).not.toHaveBeenCalled();expect(f.connection.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(2)
  expect(f.playback.close).not.toHaveBeenCalled()
 })
 

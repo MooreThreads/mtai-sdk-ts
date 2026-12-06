@@ -14,7 +14,7 @@ class Socket {
   close() { this.readyState = 3; this.onclose?.() }
 }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
-function fixture() {
+function fixture(reconnectInterval?: number) {
   const listeners = new Set<(event: AvatarMediaEvent) => void>()
   const targets: AvatarAttachment[] = [], accept: (() => void)[] = []
   const bridge: AvatarBridge = {
@@ -24,7 +24,7 @@ function fixture() {
   }
   ;(globalThis as any).mtaiAvatar = bridge
   const parent = document.createElement('div'); document.body.appendChild(parent)
-  const session = createDH2DSession(parent, { videoId: 'avatar', audioInput: false })
+  const session = createDH2DSession(parent, { videoId: 'avatar', audioInput: false, reconnectInterval })
   const frame = (sequence: bigint, turnId = 'A0') => { for (const listener of listeners) listener({ type: 'frameApplied', generation: targets[targets.length - 1].generation, sequence, turnId, audioActive: true }) }
   async function connected() {
     await flush(); const ws = Socket.instances[Socket.instances.length - 1]
@@ -97,7 +97,7 @@ test('terminal protocol rejection fences future sends rather than buffering unde
 })
 
 test.each(['socket loss', 'scheduled reconnect'])('%s buffers commands while retirement is pending and delivers once on replacement', async reason => {
-  const f = fixture(); const first = await f.connected()
+  const f = fixture(reason === 'scheduled reconnect' ? 20 * 60 * 1000 : undefined); const first = await f.connected()
   let release!: () => void
   const retiring = new Promise<void>(resolve => { release = resolve })
   ;(f.bridge.stop as jest.Mock).mockImplementationOnce(() => retiring)
@@ -105,18 +105,19 @@ test.each(['socket loss', 'scheduled reconnect'])('%s buffers commands while ret
   else await jest.advanceTimersByTimeAsync(20 * 60 * 1000)
   expect(f.session.status).toBe('reconnecting')
   expect(Socket.instances).toHaveLength(1)
-  await expect(f.session.send({ type: 'input', text: 'queued during retirement' })).resolves.toBeUndefined()
+  const submission = f.session.send({ type: 'input', text: 'queued during retirement' })
   expect(first.sent.filter(message => message.type === 'text.input')).toEqual([])
   release(); await flush()
   expect(Socket.instances).toHaveLength(2)
   const replacement = await f.connected()
+  await submission
   expect(replacement.sent.filter(message => message.type === 'text.input').map(message => message.text)).toEqual(['queued during retirement'])
   expect(first.sent.filter(message => message.type === 'text.input')).toEqual([])
   await f.session.close()
 })
 
-test('scheduled idle reconnect retains its existing interval and rejects callbacks from the retired attempt', async () => {
-  const f = fixture(); const ws = await f.connected(); const stale = ws.onmessage
+test('explicitly scheduled idle reconnect retains its interval and rejects callbacks from the retired attempt', async () => {
+  const f = fixture(20 * 60 * 1000); const ws = await f.connected(); const stale = ws.onmessage
   await jest.advanceTimersByTimeAsync(20 * 60 * 1000); await flush()
   expect(f.session.status).toBe('reconnecting'); expect(Socket.instances).toHaveLength(2); expect(ws.readyState).toBe(3)
   const messages: unknown[] = []; f.session.on('message', value => messages.push(value)); stale({ data: JSON.stringify({ type: 'asr.final', text: 'stale' }) }); expect(messages).toEqual([])

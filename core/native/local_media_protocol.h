@@ -44,7 +44,7 @@ struct Detach { uint64_t last_sequence; std::string reason; };
 struct Failure { uint32_t code; std::string message; };
 struct Cancel { uint64_t request, through_sequence; std::optional<std::string> turn; };
 struct Retired { uint64_t request, through_sequence; };
-// Variant order is the fixed v1 kind identifier minus one.
+// Variant order is the fixed v2 kind identifier minus one.
 using Payload = std::variant<Attach, Layout, Ready, Attached, OutputState, Frame,
                              ReuseAck, Eos, Detach, Failure, Cancel, Retired>;
 struct Record { Target target; Payload payload; };

@@ -1,10 +1,12 @@
+import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import type { AvatarAttachment, AvatarMediaEvent } from '../voice/avatarMediaHost'
 import { decodeLocalMedia, encodeLocalMedia, type AttachmentKey, type Layout } from '../voice/localMediaProtocol'
+import { validateLayoutPair } from '../voice/localMediaState'
 import { TextureOutput, type SharedTextures, type TextureIdentity } from './mainTexture'
 
 export interface AllocationLease { readonly fd: number, close(): void }
 export interface NativeConnection {
-  retainAllocation(): AllocationLease
+  retainAllocation(allocation: bigint): AllocationLease
   acceptLayout(allocation: bigint): void
   sendControl(wire: Uint8Array): void
   close(): Promise<void>
@@ -21,17 +23,17 @@ export interface NativePlayback {
 }
 export interface AvatarNative {
   createConnection(path: string, attach: Uint8Array, callback: (event: ConnectionEvent) => void): NativeConnection
-  createPlayback(layout: Uint8Array, callback: (event: { type: string, message?: string }) => void): NativePlayback
+  createPlayback(layouts: readonly [Uint8Array, Uint8Array], callback: (event: { type: string, message?: string }) => void): NativePlayback
   monotonicNs(): bigint
 }
 export interface TextureDestination {
   readonly frame: unknown
   /** Establish the actual receiver/context before the import acceptance probe. */
-  prepare(target: AttachmentKey, layout: Layout): Promise<void>
-  accepted(target: AttachmentKey): Promise<void>
+  prepare(target: AttachmentKey, layouts: readonly [Layout, Layout]): Promise<void>
+  accepted(target: AttachmentKey, allocation: bigint): Promise<void>
   retire(target: AttachmentKey): Promise<void>
 }
-const buffer = (value: Uint8Array) => Buffer.from(value)
+const buffer = (value: Uint8Array) => Buffer.isBuffer(value) ? value : Buffer.from(value)
 const errorOf = (error: unknown) => error instanceof Error ? error : new Error(String(error))
 function deferred() {
   let resolve!: () => void, reject!: (error: Error) => void
@@ -46,7 +48,7 @@ export class AttachmentRuntime {
   private target: AttachmentKey
   private connection?: NativeConnection
   private playback?: NativePlayback
-  private allocation?: AllocationLease
+  private allocations = new Map<bigint, { layout: Layout, wire: Uint8Array, lease: AllocationLease }>()
   private texture?: TextureOutput
   private ready = deferred()
   private preparation: Promise<void> = Promise.resolve()
@@ -60,7 +62,7 @@ export class AttachmentRuntime {
 
   constructor(readonly attachment: AvatarAttachment, private socketPath: string,
     private native: AvatarNative, private textures: SharedTextures, private destination: TextureDestination,
-    private emit: (event: AvatarMediaEvent) => void) {
+    private emit: (event: AvatarMediaEvent) => void, private diagnostics?: TextureDiagnosticObserver) {
     this.target = Object.freeze({ sessionId: attachment.dh2dSessionId, generation: attachment.generation, attachment: attachment.attachment })
   }
 
@@ -73,7 +75,11 @@ export class AttachmentRuntime {
   }
 
   submitted(identity: TextureIdentity, ok: boolean): void {
-    if (!this.closing) this.texture?.submitted(identity, ok, this.native.monotonicNs())
+    if (!this.closing && this.texture) {
+      const receiptNs = this.native.monotonicNs()
+      if (this.diagnostics) textureDiagnostic(this.diagnostics, 'submission.receipt', identity, { monotonicNs: receiptNs.toString() })
+      this.texture.submitted(identity, ok, receiptNs)
+    }
   }
   async stop(turn?: string): Promise<void> {
     if (this.closing) return
@@ -103,15 +109,33 @@ export class AttachmentRuntime {
     if (this.closing) return
     try {
       switch (event.type) {
-        case 'layout':
-          this.allocation = this.connection!.retainAllocation()
-          this.preparation = this.prepare(event.wire)
-          void this.preparation.catch(error => this.fail(errorOf(error)))
+        case 'layout': {
+          const layout = decodeLocalMedia(event.wire)
+          if (layout.kind !== 'layout' || this.allocations.has(layout.allocation) || this.allocations.size === 2) throw new Error('duplicate or extra layout')
+          const lease = this.connection!.retainAllocation(layout.allocation)
+          this.allocations.set(layout.allocation, { layout, wire: buffer(event.wire), lease })
+          if (this.allocations.size === 2) {
+            const pair = [...this.allocations.values()]
+            validateLayoutPair(pair[0].layout, pair[1].layout)
+            this.preparation = this.prepare()
+            void this.preparation.catch(error => this.fail(errorOf(error)))
+          }
           break
+        }
         case 'attached': this.ready.resolve(); break
         case 'eligible': {
           const frame = decodeLocalMedia(event.frame), state = decodeLocalMedia(event.state)
           if (frame.kind !== 'frame' || state.kind !== 'state' || state.effectiveFrame !== frame.sequence || !this.texture || !this.playback) throw new Error('eligible output without prepared attachment')
+          if (this.diagnostics) {
+            try {
+              textureDiagnostic(this.diagnostics, 'eligible', { ...this.target, allocation: frame.allocation, sequence: frame.sequence }, {
+                monotonicNs: this.native.monotonicNs().toString(), rendererFrame: frame.rendererFrame.toString(),
+                producedNs: frame.producedNs.toString(), sampleStart: frame.sampleStart.toString(), sampleCount: frame.sampleCount.toString(),
+                turnId: state.turnId ?? '', audioActive: state.audioActive,
+                phaseOriginNs: event.originNs.toString(), phaseRevision: event.revision.toString(),
+              })
+            } catch { /* Diagnostics never fail paired output dispatch. */ }
+          }
           // One native B callback dispatches both. No JS scheduling gate.
           this.playback.submitEligible(buffer(event.frame), buffer(event.state))
           void this.texture.publish(frame, { turnId: state.turnId, audioActive: state.audioActive },
@@ -124,15 +148,15 @@ export class AttachmentRuntime {
     } catch (error) { this.fail(errorOf(error)) }
   }
 
-  private async prepare(wire: Uint8Array) {
-    const layout = decodeLocalMedia(wire)
-    if (layout.kind !== 'layout') throw new Error('LAYOUT required')
+  private async prepare() {
+    const pair = [...this.allocations.values()]
+    const layouts: [Layout, Layout] = [pair[0].layout, pair[1].layout]
     const audio = deferred(); this.audioAcceptance = audio
     // Native construction can throw before Promise.all installs its handlers.
     // Observe cancellation/failure now; preparation still reports the original
     // factory error, and successful construction joins audio acceptance below.
     void audio.promise.catch(() => {})
-    this.playback = this.native.createPlayback(buffer(wire), event => {
+    this.playback = this.native.createPlayback([buffer(pair[0].wire), buffer(pair[1].wire)], event => {
       if (event.type === 'audioReady') audio.resolve()
       if (event.type === 'failed') { const error = new Error(event.message ?? 'avatar audio failed'); audio.reject(error); this.fail(error) }
     })
@@ -140,32 +164,37 @@ export class AttachmentRuntime {
     // failure while the receiver's actual graphics preparation is in progress.
     await Promise.all([audio.promise, Promise.resolve().then(() => {
       if (this.closing) throw new Error('attachment retired')
-      return this.destination.prepare(this.target, layout)
+      return this.destination.prepare(this.target, layouts)
     })])
     if (this.closing) return
     // An import-only bootstrap validates the real exported allocation/receiver
     // independently of FRAME1. It neither copies unproduced pixels nor anchors
     // B, produces a turn observation, or authorizes REUSE_ACK.
-    const references = deferred(); this.preparationReferences = references
-    const output = new TextureOutput(this.target, layout, this.allocation!.fd, this.destination.frame, this.textures, {
+    const output = new TextureOutput(this.target, [
+      { layout: layouts[0], fd: pair[0].lease.fd }, { layout: layouts[1], fd: pair[1].lease.fd },
+    ], this.destination.frame, this.textures, {
       applied: value => { if (!this.closing) this.emit({ type: 'frameApplied', generation: this.target.generation, sequence: value.identity.sequence,
         turnId: value.state.turnId ?? undefined, audioActive: value.state.audioActive }) },
       reuse: record => this.connection!.sendControl(buffer(encodeLocalMedia(record))),
       failed: error => this.fail(error),
-    })
+    }, this.diagnostics, () => this.native.monotonicNs())
     this.texture = output
     // TextureOutput validates Electron representation. Bootstrap uses the same
     // exact layout; rowOrigin remains explicit rather than relabeling pixels.
+    for (const owned of pair) {
+    if (this.closing) return
+    const layout = owned.layout
+    const references = deferred(); this.preparationReferences = references
     this.preparationImport = undefined
     try { this.preparationImport = this.textures.importSharedTexture({ textureInfo: {
       pixelFormat: 'rgba', codedSize: { width: layout.width, height: layout.height },
       visibleRect: { x: 0, y: 0, width: layout.width, height: layout.height },
       colorSpace: { primaries: 'bt709', transfer: 'srgb', matrix: 'rgb', range: 'full' },
-      handle: { nativePixmap: { planes: [{ fd: this.allocation!.fd, stride: Number(layout.stride), offset: Number(layout.offset), size: Number(layout.extent) }],
+      handle: { nativePixmap: { planes: [{ fd: owned.lease.fd, stride: Number(layout.stride), offset: Number(layout.offset), size: Number(layout.extent) }],
         modifier: layout.modifier.toString(), supportsZeroCopyWebGpuImport: false } },
     }, allReferencesReleased: () => references.resolve() }) }
     catch (error) { references.resolve(); throw error }
-    const accepted = this.destination.accepted(this.target)
+    const accepted = this.destination.accepted(this.target, layout.allocation)
     try {
       const imported = this.preparationImport
       const sent = Promise.resolve().then(() => this.textures.sendSharedTexture({ frame: this.destination.frame, importedSharedTexture: imported },
@@ -175,6 +204,7 @@ export class AttachmentRuntime {
     }
     finally { this.preparationImport.release(); this.preparationImport = undefined }
     await references.promise
+    }
     if (this.closing) return
     // No FRAME can be accepted until READY. Carry stop debt into the actual
     // native owner, including accepted work retained across media reattachment.
@@ -186,7 +216,7 @@ export class AttachmentRuntime {
       } catch (error) { pending.reject(errorOf(error)); throw error }
       finally { if (this.pendingStops.get(turn) === pending) this.pendingStops.delete(turn) }
     }))
-    if (!this.closing) this.connection!.acceptLayout(layout.allocation)
+    if (!this.closing) for (const item of pair) this.connection!.acceptLayout(item.layout.allocation)
   }
 
   private fail(error: Error) {
@@ -210,6 +240,7 @@ export class AttachmentRuntime {
     try { await (this.textureRetirement ?? this.texture?.close()) } catch (error) { failure ??= error }
     for (const result of await results) if (result.status === 'rejected') failure ??= result.reason
     if (failure) throw failure
-    this.allocation?.close(); this.allocation = undefined
+    for (const owned of this.allocations.values()) owned.lease.close()
+    this.allocations.clear()
   }
 }

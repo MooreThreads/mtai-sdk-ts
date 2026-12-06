@@ -88,18 +88,87 @@ function fixture(extra: Partial<Parameters<typeof createConversationConnection>[
     ws.message({ type: 'dh_2d_session_ready', session_id: 'canonical' })
     return requested
   }
-  async function connected() {
+  async function connected(fields = {}) {
     const target = await allocated()
     const start = ws.next('session.start')
     host.accept(target)
     await start
-    ws.message({ type: 'session.state', session_id: 'voice', state: 'connected', protocol_version: PROTOCOL_VERSION })
+    ws.message({ type: 'session.state', session_id: 'voice', state: 'connected', protocol_version: PROTOCOL_VERSION, ...fields })
     await connection.ready
     return target
   }
   const output = (type: string) => ws.sent.filter(frame => frame.type === type)
   return { ws, host, connection, allocated, connected, output }
 }
+
+test('clear rejects socket write failures and settles only on the current command result or retirement', async () => {
+  const f = fixture()
+  await f.connected()
+  const send = f.ws.send.bind(f.ws)
+  const write = jest.spyOn(f.ws, 'send').mockImplementationOnce(data => {
+    send(data)
+    throw new Error('socket write failed')
+  })
+  await expect(f.connection.send({ type: 'input', text: '/clear' })).rejects.toThrow('socket write failed')
+  write.mockRestore()
+  const abandoned = f.output('command')[0]
+  const clear = f.connection.send({ type: 'input', text: '/clear' })
+  const current = f.output('command')[1]
+  f.ws.message({ type: 'command.result', session_id: 'voice', request_id: abandoned.request_id, ok: true })
+  f.ws.message({ type: 'text.accepted', session_id: 'voice', request_id: current.request_id, turn_id: 'A0' })
+  const retired = expect(clear).rejects.toThrow('connection closed')
+  await f.connection.close()
+  await retired
+  expect(f.connection.transportOpen).toBe(false)
+})
+
+test('voice execution recovery invalidates text and snapshots without retiring the attachment', async () => {
+  const f = fixture()
+  const negotiation = { service_snapshot: 'v1', state_epoch: 'first', generation: 1 }
+  const target = await f.connected(negotiation)
+  const observed = jest.fn()
+  f.connection.onSnapshot(observed)
+  const snapshot = { type: 'session.snapshot', session_id: 'voice', state_epoch: 'first', revision: 0, state: {
+    conversation: { state: 'ended', phase: 'idle' },
+    audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+    service: { status: 'ready' },
+  } }
+  f.ws.message(snapshot)
+  expect(observed).toHaveBeenLastCalledWith(snapshot)
+  const accepted = f.connection.send({ type: 'input', text: 'accepted input' })
+  const request = f.output('text.input')[0]
+  f.ws.message({ type: 'text.accepted', session_id: 'voice', request_id: request.request_id, turn_id: 'A0' })
+  await accepted
+  const pending = f.connection.send({ type: 'input', text: 'unsettled input' })
+  f.ws.message({ type: 'session.state', session_id: 'voice', state: 'connected', protocol_version: PROTOCOL_VERSION,
+    ...negotiation, state_epoch: 'second', generation: 2 })
+  await expect(pending).rejects.toThrow('execution changed')
+  expect(observed).toHaveBeenLastCalledWith(undefined)
+  f.ws.message(snapshot)
+  expect(observed).toHaveBeenLastCalledWith(undefined)
+  await expect(f.connection.send({ type: 'input', text: 'unavailable input' })).rejects.toThrow('Service unavailable')
+  f.host.frame(target, 1, 'A0')
+  expect(f.connection.mediaStatus).toBe('ready')
+  expect(f.host.stops).toEqual([])
+  expect(f.output('session.start')).toHaveLength(1)
+  await f.connection.close()
+})
+
+test('output recovery coalesces requests and reopens only the media attachment', async () => {
+  const f = fixture()
+  const first = await f.connected()
+  const next = f.host.nextAttach.promise
+  const reset = f.connection.resetAvatarPlayback()
+  const duplicate = f.connection.resetAvatarPlayback()
+  const replacement = await next
+  expect(replacement.generation).not.toBe(first.generation)
+  expect(f.host.stops).toEqual([{ generation: first.generation, reason: 'detach' }])
+  f.host.accept(replacement)
+  await expect(Promise.all([reset, duplicate])).resolves.toEqual([true, true])
+  expect(f.output('session.start')).toHaveLength(1)
+  expect(f.ws.close).not.toHaveBeenCalled()
+  await f.connection.close()
+})
 
 test('canonical attachment and native acceptance precede the unchanged session handshake', async () => {
   const f = fixture()
@@ -615,6 +684,9 @@ test('wire STATE and resolved FRAME are not playback; healthy applied A→B alon
   wire.accept({ kind: 'layout', target, allocation: 1n, width: 3, height: 2, fourcc: ABGR8888,
     stride: 16n, offset: 0n, modifier: 0n, extent: 32n, rowOrigin: 1, colorSpace: 1,
     sampleRate: 22050, channels: 1, sampleFormat: 1 })
+  wire.accept({ kind: 'layout', target, allocation: 2n, width: 3, height: 2, fourcc: ABGR8888,
+    stride: 16n, offset: 0n, modifier: 0n, extent: 32n, rowOrigin: 1, colorSpace: 1,
+    sampleRate: 22050, channels: 1, sampleFormat: 1 })
   wire.accept({ kind: 'attached', target, allocation: 1n })
   wire.accept({ kind: 'state', target, effectiveFrame: 1n, snapshot: true, turnId: 'A0', audioActive: true })
   const a = wire.accept({ kind: 'frame', target, sequence: 1n, allocation: 1n, rendererFrame: 19n,
@@ -622,7 +694,7 @@ test('wire STATE and resolved FRAME are not playback; healthy applied A→B alon
   f.host.frame(t, 1, a.state.turnId ?? undefined, a.state.audioActive)
   wire.accept({ kind: 'state', target, effectiveFrame: 2n, snapshot: false, turnId: 'B1', audioActive: false })
   expect(f.output('playback.ended')).toEqual([])
-  const b = wire.accept({ kind: 'frame', target, sequence: 2n, allocation: 1n, rendererFrame: 20n,
+  const b = wire.accept({ kind: 'frame', target, sequence: 2n, allocation: 2n, rendererFrame: 20n,
     producedNs: 2n, sampleStart: 1n, sampleCount: 1n, pcm: Uint8Array.of(0, 0) })!
   expect(f.output('playback.ended')).toEqual([])
   // Fake media owner signals only after its playback/submission gate, not RX.

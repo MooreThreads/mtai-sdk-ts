@@ -1,3 +1,4 @@
+import { chromiumTextureDiagnostics, textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import { notifySubscriber } from '../events'
 import type { AvatarMediaEvent } from '../voice/avatarMediaHost'
 import type { AvatarBridge } from '../voice/avatarBridge'
@@ -9,8 +10,9 @@ import { WebGLCover } from './webglCover'
 /** SDK-owned channels, not an unrestricted page-to-native API. */
 export const avatarChannels = Object.freeze({ bridgeChallenge: 'mtai:avatar:bridge-challenge', bridgeReady: 'mtai:avatar:bridge-ready', prepare: 'mtai:avatar:prepare', retire: 'mtai:avatar:retire',
   prepared: 'mtai:avatar:prepared', disposed: 'mtai:avatar:disposed', accepted: 'mtai:avatar:accepted', retired: 'mtai:avatar:retired', submitted: 'mtai:avatar:submitted', failed: 'mtai:avatar:failed' })
-export type PrepareAvatar = { target: AttachmentKey, layout: Layout }
+export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout] }
 export interface PreloadPorts {
+  diagnostics?: TextureDiagnosticObserver
   ipc: { on(channel: string, listener: (event: unknown, payload: any) => void): void,
     removeListener(channel: string, listener: (event: unknown, payload: any) => void): void,
     send(channel: string, payload: unknown): void }
@@ -77,8 +79,9 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   if (!canvas) { installWindowBridge(); return }
   const electron = input ? undefined : require('electron')
   const ports: PreloadPorts = input ?? { ipc: electron.ipcRenderer, sharedTexture: electron.sharedTexture }
+  const diagnostics = ports.diagnostics ?? (!input ? chromiumTextureDiagnostics(process.env.MTAI_TEXTURE_TRACE === '1') : undefined)
   let graphicsFailure: Error | undefined
-  const makeCover = () => new WebGLCover(canvas, error => { graphicsFailure = error; fail(error) })
+  const makeCover = () => new WebGLCover(canvas, error => { graphicsFailure = error; fail(error) }, diagnostics)
   let cover = makeCover()
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
@@ -88,15 +91,15 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     if (disposed) return
     if (receiver) { fail(new Error('avatar receiver replacement requires joined retirement')); return }
     retirement = undefined
-    prepared = value; layout = value.layout
+    prepared = value; layout = value.layouts[0]
     try {
       if (graphicsFailure) { cover.dispose(); cover = makeCover(); graphicsFailure = undefined }
-      cover.checkReady(); cover.resize(value.layout.width, value.layout.height)
+      cover.checkReady(); cover.resize(value.layouts[0].width, value.layouts[0].height)
     }
     catch (error) { graphicsFailure = error instanceof Error ? error : new Error(String(error)); fail(graphicsFailure); return }
-    receiver = new TextureReceiver(value.target, value.layout.allocation, value.layout.width, value.layout.height, cover, {
+    receiver = new TextureReceiver(value.target, value.layouts, cover, {
       submitted: identity => ports.ipc.send(avatarChannels.submitted, { identity, ok: true }), failed: fail,
-    })
+    }, diagnostics)
     ports.ipc.send(avatarChannels.prepared, { target: value.target })
   }
   const closeReceiver = () => {
@@ -114,13 +117,14 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   }
   ports.ipc.on(avatarChannels.prepare, prepare); ports.ipc.on(avatarChannels.retire, retire)
   ports.sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, message) => {
+    if (message.identity.sequence !== 0n) textureDiagnostic(diagnostics, 'receiver.entry', message.identity)
     if (!prepared || disposed || !same(message.identity, prepared.target)) { importedSharedTexture.release(); return }
     if (message.identity.sequence === 0n) {
       // Actual allocation import acceptance, not FRAME1 or a healthy playback
       // observation. Do not copy unproduced pixels or advance receiver sequence.
       if (!receiver) { importedSharedTexture.release(); throw graphicsFailure ?? new Error('avatar receiver retired') }
       receiver.accept(importedSharedTexture, message)
-      ports.ipc.send(avatarChannels.accepted, { target: prepared.target })
+      ports.ipc.send(avatarChannels.accepted, { target: prepared.target, allocation: message.identity.allocation })
       return
     }
     if (!receiver) { importedSharedTexture.release(); return }

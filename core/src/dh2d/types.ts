@@ -1,3 +1,4 @@
+import type { VoiceSessionSnapshot } from '../voice/sessionSnapshot';
 import type { AvatarStatus } from '../voice/avatarMediaHost';
 import { DHConnectionEvents, DHConnectionEventTypes, DHInputMessage, EventSource, UnionEqual } from "../types";
 import type { VoiceClientToolHandler } from "../voice/channelBinding";
@@ -115,11 +116,15 @@ export type ResolvedDH2DSessionConfig = Required<Omit<DH2DSessionConfig, 'voiceC
 
 export type DH2DSessionEvents = DHConnectionEvents & {
   mediaStatus: AvatarStatus
+  snapshot: VoiceSessionSnapshot | undefined
+  serviceNegotiated: boolean
   statuschange: typeof DH2DSessionStatus[number]
 }
 export const DH2DSessionEventTypes = [
   ...DHConnectionEventTypes,
   "mediaStatus",
+  "snapshot",
+  "serviceNegotiated",
   "statuschange",
 ] as const;
 /**
@@ -139,6 +144,11 @@ export type DH2DSession = EventSource<DH2DSessionEvents> & {
    */
   readonly status: typeof DH2DSessionStatus[number]
   readonly mediaStatus: AvatarStatus
+  readonly snapshot: VoiceSessionSnapshot | undefined
+  /** Negotiation for the current connected transport. */
+  readonly serviceNegotiated: boolean | undefined
+  readonly transportOpen: boolean
+  resetAvatarPlayback(): Promise<boolean>
   attachMedia(): Promise<void>
   detachMedia(): Promise<void>
   /** SDK presentation entry; no native media ownership in the view. */
@@ -156,7 +166,8 @@ export type DH2DSession = EventSource<DH2DSessionEvents> & {
   /**
    * Sends a message to the server.
    * @param message - The message to send.
-   * @returns A promise that resolves when the message has been sent.
+   * @returns A promise that resolves on submission, or on the correlated result
+   * for `/clear` and on acceptance for text sent to a negotiated voice service.
    */
   readonly send: (message: DHInputMessage) => Promise<void>
   /**

@@ -9,6 +9,7 @@ jest.mock('electron',()=>({ipcRenderer:defaultIpc,sharedTexture:defaultShared,co
 jest.mock('./webglCover',()=>({WebGLCover:jest.fn().mockImplementation(()=>({checkReady:()=>checkReady(),submit:(...args:unknown[])=>submit(...args),dispose:()=>dispose(),resize:(...args:unknown[])=>resize(...args)}))}))
 const target={sessionId:'dh',generation:'g',attachment:'a'}
 const layout={allocation:7n,width:4,height:3,fourcc:ABGR8888,stride:16n,offset:0n,modifier:0n,extent:48n,rowOrigin:1,colorSpace:1,sampleRate:16000,channels:1,sampleFormat:1}
+const layouts=[layout,{...layout,allocation:8n}] as const
 function fixture(){
  const handlers=new Map<string,Function>(),messages:[string,any][]=[];let receive!:(data:{importedSharedTexture:ImportedVideo},message:TextureMessage)=>Promise<void>
  const ports:PreloadPorts={ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
@@ -20,7 +21,7 @@ function fixture(){
  })
  const close=jest.fn(),release=jest.fn(),frame={displayWidth:4,displayHeight:3,close} as unknown as VideoFrame
  const imported={getVideoFrame:()=>frame,release}
- return {bridge,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g')=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation:7n,sequence},rowOrigin:1})}
+ return {bridge,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g',allocation=7n)=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation,sequence},rowOrigin:1})}
 }
 beforeEach(()=>{submit.mockReset();dispose.mockReset();resize.mockReset();checkReady.mockReset();defaultIpc.on.mockClear();defaultIpc.invoke.mockClear();expose.mockClear();defaultShared.setSharedTextureReceiver.mockClear()})
 it('window bridge owns the hidden receiver and moves its same-avatar cover without another native attachment',async()=>{
@@ -47,13 +48,13 @@ it('default installation adapts Electron ipcRenderer and registers the real rece
  const bridge=installAvatarBridge({} as HTMLCanvasElement);expect(defaultIpc.on).toHaveBeenCalledWith(avatarChannels.prepare,expect.any(Function));expect(defaultShared.setSharedTextureReceiver).toHaveBeenCalled();await bridge.dispose()
 })
 it('lost graphics before prepare fails the new target without acknowledging acceptance',async()=>{
- const f=fixture();checkReady.mockImplementation(()=>{throw Error('context lost')});f.handlers.get(avatarChannels.prepare)!(null,{target,layout});await expect(f.receive(0n)).rejects.toThrow('context lost');expect(f.messages.some(([channel])=>channel===avatarChannels.prepared||channel===avatarChannels.accepted)).toBe(false);expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true);await f.bridge.dispose()
+ const f=fixture();checkReady.mockImplementation(()=>{throw Error('context lost')});f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});await expect(f.receive(0n)).rejects.toThrow('context lost');expect(f.messages.some(([channel])=>channel===avatarChannels.prepared||channel===avatarChannels.accepted)).toBe(false);expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true);await f.bridge.dispose()
 })
 it('explicit retry after joined retirement rebuilds failed graphics without replacing conversation bridge',async()=>{
  const f=fixture();checkReady.mockImplementationOnce(()=>{throw Error('context lost')})
- f.handlers.get(avatarChannels.prepare)!(null,{target,layout});expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true)
+ f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true)
  f.handlers.get(avatarChannels.retire)!(null,target);await Promise.resolve()
- f.handlers.get(avatarChannels.prepare)!(null,{target:{...target,generation:'next'},layout})
+ f.handlers.get(avatarChannels.prepare)!(null,{target:{...target,generation:'next'},layouts})
  expect(dispose).toHaveBeenCalledTimes(1);expect(f.messages[f.messages.length-1]).toEqual([avatarChannels.prepared,{target:{...target,generation:'next'}}]);await f.bridge.dispose()
 })
 
@@ -62,22 +63,25 @@ it('bridge disposal notifies main before removing its retirement listener',async
 })
 
 it('prepares hidden receiver, validates allocation probe without copying/turn observation, then submits a real frame',async()=>{
- const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layout});expect(f.messages[0][0]).toBe(avatarChannels.prepared)
- await f.receive(0n);expect(submit).not.toHaveBeenCalled();expect(f.messages[1]).toEqual([avatarChannels.accepted,{target}]);expect(f.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1)
- await f.receive(1n);expect(submit).toHaveBeenCalledTimes(1);expect(f.messages[2][0]).toBe(avatarChannels.submitted)
- await f.retired();expect(f.messages[3]).toEqual([avatarChannels.retired,{target}]);expect(dispose).not.toHaveBeenCalled()
+ const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});expect(f.messages[0][0]).toBe(avatarChannels.prepared)
+ await f.receive(0n);expect(submit).not.toHaveBeenCalled();expect(f.messages[1]).toEqual([avatarChannels.accepted,{target,allocation:7n}]);expect(f.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1)
+ await f.receive(0n,'g',8n);expect(f.messages[2]).toEqual([avatarChannels.accepted,{target,allocation:8n}])
+ await f.receive(1n);expect(submit).toHaveBeenCalledTimes(1);expect(f.messages[3][0]).toBe(avatarChannels.submitted)
+ await f.retired();expect(f.messages[4]).toEqual([avatarChannels.retired,{target}]);expect(dispose).not.toHaveBeenCalled()
  f.bridge.resize(8,6);expect(resize).toHaveBeenCalledWith(8,6);await f.bridge.dispose();expect(dispose).toHaveBeenCalledTimes(1)
 })
 it('rejects stale imported content without healthy callback and acknowledges retirement before prepare',async()=>{
  const f=fixture();f.handlers.get(avatarChannels.retire)!(null,target);expect(f.messages).toEqual([[avatarChannels.retired,{target}]])
- f.handlers.get(avatarChannels.prepare)!(null,{target,layout});await f.receive(1n,'old');expect(f.release).toHaveBeenCalledTimes(1);expect(submit).not.toHaveBeenCalled();expect(f.messages.some(([channel])=>channel===avatarChannels.submitted)).toBe(false);await f.bridge.dispose()
+ f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});await f.receive(1n,'old');expect(f.release).toHaveBeenCalledTimes(1);expect(submit).not.toHaveBeenCalled();expect(f.messages.some(([channel])=>channel===avatarChannels.submitted)).toBe(false);await f.bridge.dispose()
 })
 it('draw failure releases actual imports, reports media failure and never healthy submission',async()=>{
- const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layout});submit.mockImplementationOnce(()=>{throw Error('GPU failed')});await f.receive(1n)
+ const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});await f.receive(0n);await f.receive(0n,'g',8n);f.close.mockClear();f.release.mockClear()
+ submit.mockImplementationOnce(()=>{throw Error('GPU failed')});await f.receive(1n)
  expect(f.close).toHaveBeenCalledTimes(1);expect(f.release).toHaveBeenCalledTimes(1);expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true);expect(f.messages.some(([channel])=>channel===avatarChannels.submitted)).toBe(false);await f.bridge.dispose()
 })
 it('keeps a failed receiver retirement failed across repeated retire and dispose',async()=>{
- const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layout})
+ const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layouts})
+ await f.receive(0n);await f.receive(0n,'g',8n);f.release.mockClear()
  f.release.mockImplementation(()=>{throw Error('uncertain import release')});await f.receive(1n)
  f.handlers.get(avatarChannels.retire)!(null,target)
  await expect(f.bridge.dispose()).rejects.toThrow('uncertain import release')
@@ -86,7 +90,7 @@ it('keeps a failed receiver retirement failed across repeated retire and dispose
  expect(f.release).toHaveBeenCalledTimes(1)
 })
 it('bootstrap closes independent references and retains uncertainty across retirement',async()=>{
- const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layout})
+ const f=fixture();f.handlers.get(avatarChannels.prepare)!(null,{target,layouts})
  f.close.mockImplementation(()=>{throw Error('uncertain probe frame')})
  await expect(f.receive(0n)).rejects.toThrow('uncertain probe frame')
  expect(f.release).toHaveBeenCalledTimes(1)

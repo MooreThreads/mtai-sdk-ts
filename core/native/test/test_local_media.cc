@@ -22,12 +22,12 @@ Layout layout() {
 }
 void ordered() {
   OutputResolver state(target);auto p=layout();
-  state.accept({target,p},0);state.accept({target,Attached{7}},0);
+  state.accept({target,p},0);auto q=p;q.allocation=8;state.accept({target,q},0);state.accept({target,Attached{7}},0);
   state.accept({target,OutputState{1,true,std::string("A1"),true}},0);
   state.accept({target,OutputState{3,false,std::string("B2"),false}},0);
   auto first=state.accept({target,Frame{1,7,17,99999,0,2,{1,0,255,127}}},100);
   assert(first && first->state.turn=="A1" && first->phase.deadline_ns==100);
-  auto second=state.accept({target,Frame{2,7,18,99999,2,0,{}}},200);
+  auto second=state.accept({target,Frame{2,8,18,99999,2,0,{}}},200);
   assert(second && second->state.turn=="A1" && second->phase.deadline_ns==40000100);
   rejects([&]{state.accept({target,Frame{3,7,19,99999,2,1,{}}},300);});
   auto third=state.accept({target,Frame{3,7,19,99999,2,1,{2,0}}},90000100);
@@ -35,7 +35,7 @@ void ordered() {
   assert(third->phase.reanchored && third->phase.origin_ns==10000100);
   state.accept({target,Eos{3,3}},0);assert(!state.attached());
   rejects([&]{state.accept({target,Eos{3,3}},0);});
-  OutputResolver empty(target);empty.accept({target,p},0);empty.accept({target,Attached{7}},0);empty.accept({target,Eos{0,0}},0);
+  OutputResolver empty(target);empty.accept({target,p},0);empty.accept({target,q},0);empty.accept({target,Attached{7}},0);empty.accept({target,Eos{0,0}},0);
   OutputResolver fence(target);auto wrong=target;wrong.generation="other";
   assert(!fence.accept({wrong,p},0));rejects([&]{fence.accept({target,Attached{7}},0);});
 }
@@ -76,7 +76,7 @@ void ancillary_rejection() {
   rejects([&]{validate_allocation(layout(),small.get());});
   OutputResolver before(target);
   rejects([&]{before.accept({target,OutputState{1,true,{},false}},0);});
-  before.accept({target,layout()},0);before.accept({target,Attached{7}},0);
+  before.accept({target,layout()},0);auto second=layout();second.allocation=8;before.accept({target,second},0);before.accept({target,Attached{7}},0);
   rejects([&]{before.accept({target,Frame{1,7,1,0,0,0,{}}},0);});
   before.accept({target,OutputState{1,true,{},false}},0);
   rejects([&]{before.accept({target,OutputState{1,false,{},true}},0);});

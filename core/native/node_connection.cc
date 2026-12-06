@@ -29,7 +29,7 @@ Record decode_buffer(napi_env env,napi_value value,napi_value predicate){
 struct NodeConnection {
   napi_env env;napi_ref callback=nullptr,resource=nullptr,predicate=nullptr;napi_async_context context=nullptr;
   napi_async_cleanup_hook_handle hook=nullptr;
-  Target target;Descriptor allocation;std::shared_ptr<LocalConnection> connection;
+  Target target;std::map<uint64_t,Descriptor> allocations;std::shared_ptr<LocalConnection> connection;
   std::shared_ptr<NodeConnection> keepalive;std::list<napi_deferred> closes;
   uv_async_t activation{};bool activation_closed=false,adopting=false,native_closed=false;
   Descriptor socket;std::optional<std::string> startup_error;
@@ -71,7 +71,7 @@ struct NodeConnection {
     finish();
   }
   void finish(){
-    closed=true;closing=true;allocation=Descriptor();connection.reset();
+    closed=true;closing=true;allocations.clear();connection.reset();
     if(!cleanup){scoped([&]{settle();});dispose_refs();}
     if(hook){auto owned=hook;hook=nullptr;check(napi_remove_async_cleanup_hook(owned));}
     auto lifetime=std::move(keepalive);
@@ -95,7 +95,10 @@ void NodeConnection::activated(uv_async_t* handle) noexcept {
     if(self->closing){self->socket=Descriptor();self->native_closed=true;}
     else {
       ConnectionEvents events;
-      events.layout=[lifetime](Layout layout,Descriptor fd){auto* self=lifetime.get();self->allocation=std::move(fd);self->scoped([&]{auto value=self->event("layout");prop(self->env,value,"wire",buffer(self->env,{self->target,layout}));napi_value number;check(napi_create_int32(self->env,self->allocation.get(),&number));prop(self->env,value,"fd",number);self->emit(value);});};
+      events.layout=[lifetime](Layout layout,Descriptor fd){auto* self=lifetime.get();
+        auto inserted=self->allocations.emplace(layout.allocation,std::move(fd));
+        if(!inserted.second)throw ProtocolError("duplicate allocation descriptor");
+        self->scoped([&]{auto value=self->event("layout");prop(self->env,value,"wire",buffer(self->env,{self->target,layout}));napi_value number;check(napi_create_int32(self->env,inserted.first->second.get(),&number));prop(self->env,value,"fd",number);self->emit(value);});};
       events.attached=[lifetime]{lifetime->scoped([&]{lifetime->emit(lifetime->event("attached"));});};
       events.eligible=[lifetime](ResolvedFrame frame){auto* self=lifetime.get();self->scoped([&]{auto value=self->event("eligible");prop(self->env,value,"frame",buffer(self->env,{frame.target,frame.frame}));prop(self->env,value,"state",buffer(self->env,{frame.target,OutputState{frame.frame.sequence,true,frame.state.turn,frame.state.audio_active}}));big(self->env,value,"deadlineNs",frame.phase.deadline_ns);big(self->env,value,"originNs",frame.phase.origin_ns);big(self->env,value,"initialOriginNs",frame.phase.initial_origin_ns);big(self->env,value,"revision",frame.phase.revision);self->emit(value);});};
       events.eos=[lifetime]{lifetime->scoped([&]{lifetime->emit(lifetime->event("eos"));});};
@@ -139,8 +142,11 @@ napi_value close(napi_env env,napi_callback_info info){return guarded(env,[&]{
   if(self->closed){auto deferred=*slot;self->closes.erase(slot);check(napi_resolve_deferred(env,deferred,undef(env)));}return promise;
 });}
 napi_value retain_allocation(napi_env env,napi_callback_info info){return guarded(env,[&]{
-  size_t count=0;auto self=owner(env,info,count,nullptr);if(self->allocation.get()<0 || self->closing)throw ProtocolError("no live allocation");
-  auto lease=std::make_unique<AllocationLease>();lease->env=env;lease->descriptor=Descriptor(fcntl(self->allocation.get(),F_DUPFD_CLOEXEC,0));
+  size_t count=1;napi_value args[1];auto self=owner(env,info,count,args);uint64_t allocation=0;bool lossless=false;
+  if(count!=1 || self->closing)throw ProtocolError("no live allocation");
+  check(napi_get_value_bigint_uint64(env,args[0],&allocation,&lossless));
+  if(!lossless || !self->allocations.count(allocation))throw ProtocolError("no matching allocation");
+  auto lease=std::make_unique<AllocationLease>();lease->env=env;lease->descriptor=Descriptor(fcntl(self->allocations.at(allocation).get(),F_DUPFD_CLOEXEC,0));
   if(lease->descriptor.get()<0)throw std::system_error(errno,std::generic_category(),"retain allocation");
   napi_value object,fd;check(napi_create_object(env,&object));check(napi_create_int32(env,lease->descriptor.get(),&fd));
   napi_property_descriptor properties[]={{"fd",nullptr,nullptr,nullptr,nullptr,fd,napi_enumerable,nullptr},{"close",nullptr,lease_close,nullptr,nullptr,nullptr,napi_default,nullptr}};

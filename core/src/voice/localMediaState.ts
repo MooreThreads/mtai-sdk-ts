@@ -9,13 +9,19 @@ const sameTarget = (a: AttachmentKey, b: AttachmentKey) => a.sessionId === b.ses
   && a.generation === b.generation && a.attachment === b.attachment
 const fail = (message: string): never => { throw new LocalMediaProtocolError(message) }
 
+export function validateLayoutPair(first: Layout, second: Layout): void {
+  if (!first.allocation || !second.allocation || first.allocation === second.allocation
+      || (['width','height','fourcc','rowOrigin','colorSpace','sampleRate','channels','sampleFormat'] as const)
+        .some(field => first[field] !== second[field])) fail('incompatible allocation pair')
+}
+
 /** Resolves ordered output metadata; it does NOT report playback or authorize
  * source reuse. Native B pacing, PCM acceptance and healthy texture submission
  * must precede the later frameApplied observation. No tracker is called here.
  */
 export class LocalMediaState {
   private target: AttachmentKey
-  private layout?: Readonly<Layout>
+  private layouts = new Map<bigint, Readonly<Layout>>()
   private isAttached = false
   private ended = false
   private sequence = 0n
@@ -32,7 +38,7 @@ export class LocalMediaState {
     if (this.ended) return fail('local media attachment has ended')
     switch (record.kind) {
       case 'layout': {
-        if (this.layout) return fail('attachment already has a layout')
+        if (this.isAttached || this.layouts.size === 2 || this.layouts.has(record.allocation)) return fail('duplicate or extra layout')
         if (record.allocation === 0n || record.width === 0 || record.height === 0
             || record.sampleRate === 0 || record.channels === 0 || record.sampleFormat !== 1
             || record.fourcc !== ABGR8888 || record.colorSpace !== 1
@@ -41,11 +47,13 @@ export class LocalMediaState {
         if (record.stride < rowBytes || record.offset + BigInt(record.height - 1) * record.stride + rowBytes > record.extent) {
           return fail('image does not fit allocation layout')
         }
-        this.layout = Object.freeze({ ...record })
+        const first = this.layouts.values().next().value
+        if (first) validateLayoutPair(first, record)
+        this.layouts.set(record.allocation, Object.freeze({ ...record }))
         return null
       }
       case 'attached':
-        if (!this.layout || this.isAttached || record.allocation !== this.layout.allocation) return fail('unmatched attachment acknowledgement')
+        if (this.layouts.size !== 2 || this.isAttached || record.allocation !== this.layouts.keys().next().value) return fail('unmatched attachment acknowledgement')
         this.isAttached = true
         return null
       case 'state': {
@@ -59,9 +67,10 @@ export class LocalMediaState {
         return null
       }
       case 'frame': {
-        if (!this.layout || !this.isAttached || record.allocation !== this.layout.allocation) return fail('frame before matching attachment')
+        const layout = this.layouts.get(record.allocation)
+        if (!layout || !this.isAttached) return fail('frame before matching attachment')
         if (record.sequence !== this.sequence + 1n || record.sampleStart !== this.samples) return fail('noncontiguous publication or sample identity')
-        if (BigInt(record.pcm.byteLength) !== record.sampleCount * BigInt(this.layout.channels) * 2n) return fail('PCM count does not match accepted format')
+        if (BigInt(record.pcm.byteLength) !== record.sampleCount * BigInt(layout.channels) * 2n) return fail('PCM count does not match accepted format')
         const state = this.pendingStates.get(record.sequence) ?? this.state
         if (!state) return fail('frame has no initial output state')
         this.sequence = record.sequence

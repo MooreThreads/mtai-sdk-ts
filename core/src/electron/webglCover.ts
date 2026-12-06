@@ -1,3 +1,5 @@
+import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
+import type { TextureIdentity } from './mainTexture'
 import type { FrameCover } from './textureReceiver'
 
 const vertexSource = `attribute vec2 position; varying vec2 uv;
@@ -6,7 +8,8 @@ const fragmentSource = `precision mediump float; varying vec2 uv; uniform sample
 void main(){vec2 source=vec2(uv.x,bottomOrigin?1.-uv.y:uv.y);gl_FragColor=vec4(texture2D(image,source).rgb,1.);}`
 
 /** Independent GPU texture retains the last copied image for redraw after
- * source release. No readback, per-frame finish, rAF or visibility prerequisite.
+ * source release. Completes texImage2D with gl.finish() before releasing the
+ * shared source; no readback, rAF or visibility prerequisite.
  * Actual pixel/orientation parity requires separate hardware qualification. */
 export class WebGLCover implements FrameCover {
   private gl: WebGLRenderingContext
@@ -20,7 +23,8 @@ export class WebGLCover implements FrameCover {
   private disposed = false
   private loss = (event: Event) => { event.preventDefault(); this.fail(new Error('avatar WebGL context lost')) }
 
-  constructor(private canvas: HTMLCanvasElement, private onFailure: (error: Error) => void) {
+  constructor(private canvas: HTMLCanvasElement, private onFailure: (error: Error) => void,
+    private diagnostics?: TextureDiagnosticObserver) {
     const gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false })
     if (!gl) throw new Error('avatar WebGL unavailable')
     this.gl = gl
@@ -57,16 +61,24 @@ export class WebGLCover implements FrameCover {
     } catch (error) { this.dispose(); throw error }
   }
 
-  submit(frame: VideoFrame, rowOrigin: number): void {
+  submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void {
     try {
       this.check()
       if (rowOrigin !== 1 && rowOrigin !== 2) throw new Error('unsupported avatar row orientation')
       const gl = this.gl
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.texture!)
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      if (identity) textureDiagnostic(this.diagnostics, 'copy.begin', identity)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+      // Wire v2 has no consumer-to-producer DMA-BUF sync fence FD, and
+      // Chromium's sharedTexture/VideoFrame release can complete before GPU
+      // execution of texImage2D finishes. Complete the copy from the shared
+      // surface before returning so REUSE_ACK never permits overwriting an
+      // unread allocation.
+      gl.finish()
+      if (identity) textureDiagnostic(this.diagnostics, 'copy.end', identity)
       gl.uniform1i(this.bottomOrigin, rowOrigin === 2 ? 1 : 0)
-      this.draw(); this.check(); this.hasImage = true
+      this.draw(identity); this.check(); this.hasImage = true
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
   }
 
@@ -93,7 +105,13 @@ export class WebGLCover implements FrameCover {
     for (const shader of this.shaders) gl.deleteShader(shader)
     this.shaders = []; this.hasImage = false
   }
-  private draw() { this.gl.viewport(0, 0, this.canvas.width, this.canvas.height); this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4) }
+  private draw(identity?: TextureIdentity) {
+    this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+    // Retained-cover resize redraws have no new publication identity/marker.
+    if (identity) textureDiagnostic(this.diagnostics, 'draw.begin', identity)
+    this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4)
+    if (identity) textureDiagnostic(this.diagnostics, 'draw.end', identity)
+  }
   private check() {
     if (this.failed || this.disposed || this.gl.isContextLost() || this.gl.getError() !== this.gl.NO_ERROR) throw new Error('avatar WebGL unhealthy')
   }

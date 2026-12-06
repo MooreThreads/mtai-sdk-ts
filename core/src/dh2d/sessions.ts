@@ -4,6 +4,8 @@ import { hooks } from '../hooks'
 import type { DHInputMessage, DHOutputMessage } from '../types'
 import type { AvatarStatus } from '../voice/avatarMediaHost'
 import { createConversationBinding } from '../voice/conversationBinding'
+import { createSnapshotObservation, type VoiceSessionSnapshot } from '../voice/sessionSnapshot'
+import { createPlayerErrorBadge, voiceNoticeMessage } from './serviceUnavailableBadge'
 import { avatarBridge } from '../voice/avatarBridge'
 import { connectVoiceClient, VoiceProtocolError, type VoiceClientConnection } from './voiceConnections'
 import type { DH2DSession, DH2DSessionConfig, DH2DSessionEvents } from './types'
@@ -18,15 +20,34 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   const container = document.createElement('div'); container.id = 'mt_dh2d_container'
   container.style.cssText = 'width:100%;height:100%;position:relative'; parent.appendChild(container)
   const binding = resolved.voiceClient.wechatPluginEndpoint
-    ? createConversationBinding(resolved.voiceClient.wechatPluginEndpoint, container) : undefined
+    ? createConversationBinding(resolved.voiceClient.wechatPluginEndpoint, container, logger) : undefined
   let closed = false, terminated = false, connection: VoiceClientConnection | undefined, retirement: Promise<void> | undefined
   let status: DH2DSession['status'] = 'pending', mediaStatus: AvatarStatus = 'loading'
   let latestVoiceStatus: DHOutputMessage | undefined
-  const buffered: DHInputMessage[] = []
+  const snapshots = createSnapshotObservation()
+  const buffered: { message: DHInputMessage, resolve: () => void, reject: (error: Error) => void }[] = []
+  const rejectBuffered = (error: Error) => {
+    for (const entry of buffered.splice(0)) entry.reject(error)
+  }
+  let badge: HTMLElement | undefined
+  let notice: string | undefined
+  function refreshNotice(current?: VoiceClientConnection) {
+    const state = current?.voice.serviceState()
+    const snapshot = snapshots.value?.state
+    const next = voiceNoticeMessage(state?.status === 'unavailable' ? state.reason : undefined,
+      current?.voice.audioInputError(), Boolean(snapshot?.audio_input.wake_hint),
+      snapshot?.asr_error === 'provider_failure', snapshot?.tts_error === 'provider_failure')
+    if (next === notice) return
+    notice = next
+    badge?.remove()
+    badge = next ? createPlayerErrorBadge(container.ownerDocument, next) : undefined
+    if (badge) container.append(badge)
+  }
   let selectedId = resolved.sessionId
   const setStatus = (next: DH2DSession['status']) => { status = next; if (next !== 'connected') latestVoiceStatus = undefined; evt.emit('statuschange', next) }
   const setMedia = (next: AvatarStatus) => { if (mediaStatus === next) return; mediaStatus = next; evt.emit('mediaStatus', next) }
   const on: typeof evt.on = (event, handler) => {
+    if (event === 'snapshot') return snapshots.subscribe(handler as (value: VoiceSessionSnapshot | undefined) => void)
     const off = evt.on(event, handler)
     if (event === 'mediaStatus') notifySubscriber(handler as (status: AvatarStatus) => void, mediaStatus)
     if (event === 'message' && status === 'connected' && latestVoiceStatus) notifySubscriber(handler as (value: DHOutputMessage) => void, { ...latestVoiceStatus })
@@ -35,14 +56,27 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   const session: DH2DSession = {
     get sessionId() { return selectedId }, get videoId() { return resolved.videoId }, get status() { return status },
     get mediaStatus() { return mediaStatus },
+    get snapshot() { return snapshots.value },
+    get serviceNegotiated() { return status === 'connected' && !closed ? connection?.voice.serviceNegotiated() : undefined },
+    get transportOpen() { return status === 'connected' && !closed && connection?.transportOpen === true },
+    async resetAvatarPlayback() {
+      if (closed || status !== 'connected' || !connection) return false
+      const current = connection
+      const result = await current.resetAvatarPlayback()
+      return result && !closed && connection === current && status === 'connected'
+    },
     async send(message) {
       if (closed || terminated) throw new Error('Trying to send message after session is closed')
-      if (message.type === 'config') return // unchanged voice configuration behavior
-      if (status === 'connected' && connection) await connection.send(message)
-      else buffered.push(message)
+      if (message.type === 'config' || message.type === 'ping') return
+      if (status === 'connected' && connection) return connection.send(message)
+      return new Promise<void>((resolve, reject) => buffered.push({ message, resolve, reject }))
     },
     async config() { /* unchanged voice configuration has no wire equivalent */ },
-    on, off: evt.off,
+    on, off<K extends keyof DH2DSessionEvents>(event: K, handler?: (value: DH2DSessionEvents[K]) => void) {
+      if (event === 'snapshot') snapshots.unsubscribe(handler as ((value: VoiceSessionSnapshot | undefined) => void) | undefined)
+      else if (handler) evt.off(event, handler)
+      else evt.off(event)
+    },
     attachMedia() { return connection?.attachMedia() ?? Promise.resolve() },
     detachMedia() { return connection?.detachMedia() ?? Promise.resolve() },
     mountAvatar(selector) { avatarBridge().mount(selector, resolved.videoId) },
@@ -60,9 +94,16 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
     },
   }
   function observe(current: VoiceClientConnection) {
-    const off = [current.on('mediaStatus', setMedia), current.on('audio', value => { if (value instanceof ArrayBuffer || (typeof Blob !== 'undefined' && value instanceof Blob)) evt.emit('audio', value) }), current.on('message', message => {
+    const off = [current.onSnapshot(value => {
+      if (closed || connection !== current) return
+      snapshots.publish(value)
+      if (!closed && connection === current) refreshNotice(current)
+    }), current.on('serviceNegotiated', value => {
+      if (!closed && status === 'connected' && connection === current) evt.emit('serviceNegotiated', value)
+    }), current.on('mediaStatus', setMedia), current.on('audio', value => { if (value instanceof ArrayBuffer || (typeof Blob !== 'undefined' && value instanceof Blob)) evt.emit('audio', value) }), current.on('message', message => {
       if (message.type === 'session_ended') { void session.close().catch(() => {}); return }
       if (message.type === 'status_change') latestVoiceStatus = { ...message }
+      refreshNotice(current)
       evt.emit('message', message)
     })]
     return () => off.forEach(unsubscribe => unsubscribe())
@@ -81,17 +122,27 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
         try {
           if (closed) return
           setStatus('connected')
-          for (const message of buffered.splice(0)) await current.send(message)
+          if (current.voice.serviceNegotiated()) rejectBuffered(new Error('Voice text or control was not submitted before readiness.'))
+          else for (const { message, resolve, reject } of buffered.splice(0)) void current.send(message).then(resolve, reject)
           await withChild(scope, child => untilFailed(current, resolved.reconnectInterval, child))
           // Ordinary reconnect must buffer controls before joining the retired
           // owner. Terminal protocol errors throw past this transition.
           if (!closed) { setStatus('reconnecting'); setMedia('loading') }
-        } finally { unobserve(); await current.close(); if (connection === current) connection = undefined }
+        } finally {
+          unobserve()
+          snapshots.publish(undefined)
+          refreshNotice()
+          await current.close()
+          if (connection === current) connection = undefined
+        }
       }
     } catch (error: any) {
       if (!closed) { setStatus('failed'); if (!(error instanceof VoiceProtocolError)) throw error }
     } finally {
-      terminated = true; buffered.length = 0
+      terminated = true
+      rejectBuffered(new Error('Voice connection closed before submission.'))
+      snapshots.publish(undefined)
+      snapshots.unsubscribe()
       if (closed) setStatus('closed')
       try { await connection?.close() }
       finally { binding?.dispose(); container.remove(); await hooks.dh2d.afterClosingSession(session) }

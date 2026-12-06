@@ -10,7 +10,8 @@ export type TurnTransition = {
  * A validated A→B retires A once. Missing/invalid/conflicting observations never
  * mean idle. Retired tokens cannot reopen within the same connection generation.
  * Explicit stop can retire a known accepted turn that never reached the player,
- * without ending a different current turn. Only reset begins a new generation.
+ * without ending a different current turn. Only admission on a new execution
+ * can reopen an individually retired token.
  */
 export function createTurnTransitionTracker() {
   let currentTurn: string | undefined
@@ -43,6 +44,7 @@ export function createTurnTransitionTracker() {
   return {
     observe, endCurrent, endAcceptedTurn,
     currentTurn: () => currentTurn,
+    readmitOutput: (turnId: string) => reported.delete(turnId),
     reset() { currentTurn = undefined; reported.clear() },
   }
 }

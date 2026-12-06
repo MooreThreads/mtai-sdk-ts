@@ -17,7 +17,7 @@ function fixture(options: { compile?: boolean, link?: boolean, texture?: boolean
     createBuffer: () => ({}), createTexture: () => options.texture === false ? null : {},
     bindBuffer: jest.fn(), bufferData: jest.fn(), getAttribLocation: () => 0, enableVertexAttribArray: jest.fn(), vertexAttribPointer: jest.fn(),
     getUniformLocation: (_program: unknown, name: string) => ({ name }), activeTexture: jest.fn(), bindTexture: jest.fn(),
-    uniform1i: jest.fn(), texParameteri: jest.fn(), pixelStorei: jest.fn(), texImage2D: jest.fn(), viewport: jest.fn(), drawArrays: jest.fn(),
+    uniform1i: jest.fn(), texParameteri: jest.fn(), pixelStorei: jest.fn(), texImage2D: jest.fn(), finish: jest.fn(), viewport: jest.fn(), drawArrays: jest.fn(),
     isContextLost: () => lost, getError: () => { const result = error; error = 0; return result },
     deleteTexture: jest.fn(), deleteBuffer: jest.fn(), deleteProgram: jest.fn(() => { deletedProgram = true; reclaim() }), deleteShader: jest.fn((shader: object) => liveShaders.delete(shader)),
   }
@@ -26,15 +26,17 @@ function fixture(options: { compile?: boolean, link?: boolean, texture?: boolean
   const failed = jest.fn()
   return { canvas, gl, failed, retainedGraphics: () => Boolean(currentProgram) || liveShaders.size !== 0 || attachedShaders.size !== 0,
     lose: () => { lost = true; canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })) },
-    error: () => { error = 1282 }, create: () => new WebGLCover(canvas, failed) }
+    error: () => { error = 1282 }, create: (diagnostics?: import('./diagnostics').TextureDiagnosticObserver) => new WebGLCover(canvas, failed, diagnostics) }
 }
 it('copies into independent texture and redraws retained cover without another source upload', () => {
   const f = fixture(), cover = f.create(), frame = {} as VideoFrame
   cover.submit(frame, 1)
   expect(f.gl.texImage2D).toHaveBeenCalledWith(f.gl.TEXTURE_2D, 0, f.gl.RGBA, f.gl.RGBA, f.gl.UNSIGNED_BYTE, frame)
+  expect(f.gl.finish).toHaveBeenCalledTimes(1)
+  expect(f.gl.texImage2D.mock.invocationCallOrder[0]).toBeLessThan(f.gl.finish.mock.invocationCallOrder[0])
   expect(f.gl.drawArrays).toHaveBeenCalledTimes(1)
   cover.resize(8, 6); expect(f.canvas.width).toBe(8); expect(f.canvas.height).toBe(6)
-  expect(f.gl.drawArrays).toHaveBeenCalledTimes(2); expect(f.gl.texImage2D).toHaveBeenCalledTimes(1)
+  expect(f.gl.drawArrays).toHaveBeenCalledTimes(2); expect(f.gl.texImage2D).toHaveBeenCalledTimes(1); expect(f.gl.finish).toHaveBeenCalledTimes(1)
   cover.dispose(); cover.dispose(); expect(f.gl.deleteTexture).toHaveBeenCalledTimes(1)
   expect(f.gl.deleteBuffer).toHaveBeenCalledTimes(1); expect(f.gl.deleteProgram).toHaveBeenCalledTimes(1); expect(f.gl.deleteShader).toHaveBeenCalledTimes(2); expect(f.retainedGraphics()).toBe(false)
 })
@@ -61,4 +63,29 @@ it('context loss fails once and invalidates retained cover without readback/reco
   const f = fixture(), cover = f.create(); cover.submit({} as VideoFrame, 1)
   f.lose(); f.lose(); expect(f.failed).toHaveBeenCalledTimes(1)
   expect(() => cover.submit({} as VideoFrame, 1)).toThrow(); cover.dispose()
+})
+
+it('marks the exact copy/draw identity, not retained resize, and isolates observer failures', () => {
+  const f = fixture(), events: import('./diagnostics').TextureDiagnostic[] = [], order: string[] = []
+  f.gl.texImage2D.mockImplementation(() => { order.push('texImage2D') })
+  f.gl.finish.mockImplementation(() => { order.push('finish') })
+  const identity = { sessionId: 's', generation: 'g', attachment: 'a', allocation: 1n, sequence: 2n }
+  const cover = f.create(event => { events.push(event); order.push(event.stage) })
+  cover.submit({} as VideoFrame, 1, identity)
+  expect(events.map(event => event.stage)).toEqual(['copy.begin', 'copy.end', 'draw.begin', 'draw.end'])
+  expect(order.slice(0, 4)).toEqual(['copy.begin', 'texImage2D', 'finish', 'copy.end'])
+  for (const event of events) expect(event.identity).toEqual(identity)
+  cover.resize(8, 6); expect(events).toHaveLength(4)
+  cover.dispose()
+  const throwing = fixture(), second = throwing.create(() => { throw new Error('diagnostic sink failed') })
+  expect(() => second.submit({} as VideoFrame, 1, identity)).not.toThrow()
+  expect(throwing.gl.drawArrays).toHaveBeenCalledTimes(1)
+  expect(throwing.failed).not.toHaveBeenCalled(); second.dispose()
+})
+it('failed draw emits no successful draw-return marker', () => {
+  const f = fixture(), stages: string[] = [], cover = f.create(event => stages.push(event.stage))
+  f.gl.drawArrays.mockImplementationOnce(() => { throw new Error('draw failed') })
+  expect(() => cover.submit({} as VideoFrame, 1,
+    { sessionId: 's', generation: 'g', attachment: 'a', allocation: 1n, sequence: 1n })).toThrow('draw failed')
+  expect(stages).not.toContain('draw.end'); cover.dispose()
 })

@@ -20,6 +20,7 @@ function ingest(owner: LocalMediaState, value: LocalMediaRecord) {
 function attached(snapshot = true) {
   const owner = new LocalMediaState(target)
   ingest(owner, layout())
+  ingest(owner, { ...layout(), allocation: 2n })
   ingest(owner, { kind: 'attached', target, allocation: 1n })
   if (snapshot) ingest(owner, state())
   return owner
@@ -30,9 +31,35 @@ test('layout is preparation; matching ATTACHED is a separate protocol milestone'
   expect(owner.attached).toBe(false)
   expect(ingest(owner, layout())).toBeNull()
   expect(owner.attached).toBe(false)
+  expect(ingest(owner, { ...layout(), allocation: 2n })).toBeNull()
   expect(ingest(owner, { kind: 'attached', target, allocation: 1n })).toBeNull()
   expect(owner.attached).toBe(true)
   expect(ingest(owner, state())).toBeNull()
+})
+
+test.each([
+  ['duplicate', { allocation: 1n }], ['dimensions', { width: 2 }],
+  ['orientation', { rowOrigin: 2 }], ['audio', { sampleRate: 16000 }],
+])('rejects an incompatible second layout: %s', (_, defect) => {
+  const owner = new LocalMediaState(target)
+  ingest(owner, layout())
+  expect(() => ingest(owner, { ...layout(), allocation: 2n, ...defect })).toThrow(LocalMediaProtocolError)
+  expect(owner.attached).toBe(false)
+})
+
+test('requires both layouts and canonical attachment and rejects a third allocation', () => {
+  const owner = new LocalMediaState(target)
+  ingest(owner, layout())
+  expect(() => ingest(owner, { kind: 'attached', target, allocation: 1n })).toThrow(LocalMediaProtocolError)
+  ingest(owner, { ...layout(), allocation: 2n })
+  expect(() => ingest(owner, { kind: 'attached', target, allocation: 2n })).toThrow(LocalMediaProtocolError)
+  expect(() => ingest(owner, { ...layout(), allocation: 3n })).toThrow(LocalMediaProtocolError)
+  ingest(owner, { kind: 'attached', target, allocation: 1n })
+  ingest(owner, state())
+  const first = ingest(owner, frame())!
+  const second = ingest(owner, { ...frame(2n, 2n), allocation: 2n })!
+  expect([first.frame.sampleStart, second.frame.sampleStart]).toEqual([0n, 2n])
+  expect(second.state.turnId).toBe('A0')
 })
 
 test('future state applies only at its frame, with immutable prior observations and repeated state', () => {
@@ -57,7 +84,7 @@ test.each(['sessionId', 'generation', 'attachment'] as const)('stale %s cannot r
 test.each([
   ['publication-gap', { sequence: 3n }],
   ['sample-gap', { sampleStart: 3n }],
-  ['wrong-allocation', { allocation: 2n }],
+  ['wrong-allocation', { allocation: 3n }],
   ['pcm-count', { sampleCount: 3n }],
 ])('invalid current FRAME cannot create an observation: %s', (_, defect) => {
   const owner = attached(); ingest(owner, frame())
@@ -95,6 +122,7 @@ test.each([
 test('layout extent arithmetic remains lossless beyond JavaScript Number precision', () => {
   const owner = new LocalMediaState(target), offset = 9007199254740993n
   expect(ingest(owner, { ...layout(), offset, extent: offset + 28n })).toBeNull()
+  ingest(owner, { ...layout(), allocation: 2n })
   expect(ingest(owner, { kind: 'attached', target, allocation: 1n })).toBeNull()
   expect(owner.attached).toBe(true) // metadata only, not a successful native import
 })

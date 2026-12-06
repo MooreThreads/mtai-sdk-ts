@@ -21,7 +21,8 @@ class OutputResolver {
   bool attached() const {return attached_ && !ended_;}
  private:
   Target target_;
-  std::optional<Layout> layout_;
+  std::map<uint64_t,Layout> layouts_;
+  uint64_t canonical_=0;
   bool attached_=false,ended_=false;
   uint64_t sequence_=0,samples_=0,last_state_=0;
   std::map<uint64_t,EffectiveState> pending_;
@@ -29,6 +30,7 @@ class OutputResolver {
   PlaybackClock clock_;
 };
 void validate_layout(const Layout& layout);
+void validate_layout_pair(const Layout& first, const Layout& second);
 // Actual FD extent check, not GPU importer/audio acceptance. Does not consume FD.
 void validate_allocation(const Layout& layout,int descriptor);
 }  // namespace mtai::avatar

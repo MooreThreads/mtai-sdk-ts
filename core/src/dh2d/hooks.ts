@@ -4,10 +4,11 @@ import { box } from '../box'
 import { config as rootConfig } from '../config'
 
 function defaultConfig(config?: DH2DSessionConfig): ResolvedDH2DSessionConfig {
-  return { ...config, voiceClient: config?.voiceClient || rootConfig().voiceClient,
+  const voiceClient = config?.voiceClient || rootConfig().voiceClient
+  return { ...config, voiceClient,
     rtcConfiguration: config?.rtcConfiguration || {}, audioInput: config?.audioInput || false,
     sessionId: config?.sessionId || Math.random().toString(36).substring(2, 15), videoId: config?.videoId || 'liruyun',
-    frameRate: config?.frameRate || 25, reconnectInterval: config?.reconnectInterval || 20 * 60 * 1000,
+    frameRate: config?.frameRate || 25, reconnectInterval: config?.reconnectInterval || (voiceClient ? 0 : 20 * 60 * 1000),
     connectTimeout: config?.connectTimeout || 60 * 1000, maxAudioVideoDurationDifference: config?.maxAudioVideoDurationDifference || 10 * 1000,
     pingInterval: config?.pingInterval || 10 * 1000, pingTimeout: config?.pingTimeout || 5 * 1000 }
 }

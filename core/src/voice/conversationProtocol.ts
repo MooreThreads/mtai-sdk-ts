@@ -84,7 +84,14 @@ export function voiceClientWebSocketUrl(base: string, videoId: string, sessionId
 /** Preserve the current app-to-client translations; config/ping are ignored. */
 export async function sendVoiceClientMessage(
   ws: Pick<WebSocket, 'send'>, adapter: VoiceMessageAdapter, message: DHInputMessage,
+  sendFrame: (frame: VoiceClientFrame) => void | Promise<void> = frame => ws.send(JSON.stringify(frame)),
 ): Promise<void> {
+  const startsWork = message.type === 'input' || message.type === 'wakeup'
+    || (message.type === 'sleep' && !!message.text?.trim())
+    || (message.type === 'asr_session' && message.command === 'start')
+  if (adapter.serviceNegotiated?.() && adapter.serviceState?.()?.status !== 'ready' && startsWork) {
+    throw new Error('Service unavailable; request was not accepted.')
+  }
   let frames: VoiceClientFrame[] = []
   switch (message.type) {
     case 'wakeup': frames = adapter.wakeup(message.text); break
@@ -108,5 +115,5 @@ export async function sendVoiceClientMessage(
       frames = adapter.asrSession(message.command)
       break
   }
-  frames.forEach(frame => ws.send(JSON.stringify(frame)))
+  await Promise.all(frames.map(sendFrame))
 }

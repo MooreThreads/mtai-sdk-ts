@@ -36,8 +36,8 @@ void LocalConnection::start(uv_loop_t* loop) {
 }
 void LocalConnection::accept_layout(uint64_t allocation) {
   if(closing_)throw ProtocolError("acceptance after close");
-  if(!layout_ || accepted_ || layout_->allocation!=allocation)throw ProtocolError("unmatched native acceptance");
-  accepted_=true;send_control({target_,Ready{allocation}});
+  if(layouts_.size()!=2 || !layouts_.count(allocation) || accepted_.count(allocation))throw ProtocolError("unmatched native acceptance");
+  accepted_.insert(allocation);send_control({target_,Ready{allocation}});
 }
 void LocalConnection::send_control(Record record) {
   if(closing_ || eof_)throw ProtocolError("send after connection close");
@@ -46,7 +46,7 @@ void LocalConnection::send_control(Record record) {
      && !std::holds_alternative<Detach>(record.payload) && !std::holds_alternative<Failure>(record.payload))
     throw ProtocolError("unsupported outgoing control");
   if(auto* ready=std::get_if<Ready>(&record.payload))
-    if(!accepted_ || !layout_ || ready->allocation!=layout_->allocation)throw ProtocolError("READY without native acceptance");
+    if(!accepted_.count(ready->allocation))throw ProtocolError("READY without native acceptance");
   writes_.push_back(std::move(record));
   try {write();}catch(const std::exception& error){fail(error.what());}
 }
@@ -92,12 +92,12 @@ void LocalConnection::consume(Received received) {
   if(!(received.record.target==target_))return;
   if(auto* value=std::get_if<Layout>(&received.record.payload)) {
     validate_allocation(*value,received.descriptor.get());resolver_.accept(received.record,received.received_ns);
-    layout_=*value;
+    layouts_.emplace(value->allocation,*value);
     if(!events_.layout)throw ProtocolError("missing actual native acceptance owner");
     events_.layout(*value,std::move(received.descriptor));return;
   }
   if(std::holds_alternative<Attached>(received.record.payload)) {
-    if(!accepted_)throw ProtocolError("ATTACHED before actual native acceptance");
+    if(accepted_.size()!=2)throw ProtocolError("ATTACHED before actual native acceptance");
     resolver_.accept(std::move(received.record),received.received_ns);
     if(events_.attached)events_.attached();
     return;

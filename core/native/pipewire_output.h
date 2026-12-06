@@ -46,7 +46,7 @@ class PipewireOutput {
   static void processing(void*) noexcept;
   static void drained(void*) noexcept;
   static pw_stream_events callbacks();
-  Target target_;Layout layout_;
+  Target target_;Layout layout_;uint32_t output_channels_=0;
   PcmCustody::Notify notify_;void* notify_data_;
   pw_thread_loop* loop_=nullptr;pw_stream* stream_=nullptr;spa_source* completion_event_=nullptr;
   std::unique_ptr<PcmCustody> custody_;

@@ -14,10 +14,10 @@ struct Lock {
 };
 }
 PipewireOutput::PipewireOutput(Target target,Layout layout,PcmCustody::Notify notify,void* data)
- :target_(std::move(target)),layout_(layout),notify_(notify),notify_data_(data),callbacks_(callbacks()) {
+ :target_(std::move(target)),layout_(layout),output_channels_(layout_.channels==1?2u:layout_.channels),notify_(notify),notify_data_(data),callbacks_(callbacks()) {
   validate_layout(layout_);if(!notify_)throw ProtocolError("output requires completion notification");
   // SPA raw audio representation, not a new media ceiling.
-  if(layout_.channels>SPA_AUDIO_MAX_CHANNELS)throw ProtocolError("unsupported SPA channel representation");
+  if(output_channels_>SPA_AUDIO_MAX_CHANNELS)throw ProtocolError("unsupported SPA channel representation");
 }
 PipewireOutput::~PipewireOutput(){if(!closed_ && (loop_ || custody_ || stream_))std::terminate();}
 pw_stream_events PipewireOutput::callbacks(){
@@ -49,7 +49,16 @@ void PipewireOutput::open(){
   Lock lock(loop_);
   uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));
   spa_audio_info_raw info{};info.format=SPA_AUDIO_FORMAT_S16_LE;info.rate=layout_.sample_rate;
-  info.channels=layout_.channels;info.flags=SPA_AUDIO_FLAG_UNPOSITIONED;
+  info.channels=output_channels_;
+  if(output_channels_==2){
+    // Explicit FL/FR ensures PipeWire links stereo outputs (including
+    // multi-channel stereo-headphone codecs) instead of routing unpositioned
+    // mono onto a silent center channel.
+    info.position[0]=SPA_AUDIO_CHANNEL_FL;
+    info.position[1]=SPA_AUDIO_CHANNEL_FR;
+  } else {
+    info.flags=SPA_AUDIO_FLAG_UNPOSITIONED;
+  }
   const spa_pod* parameters[]={spa_format_audio_raw_build(&builder,SPA_PARAM_EnumFormat,&info)};
   checked(pw_stream_connect(stream_,PW_DIRECTION_OUTPUT,PW_ID_ANY,
     pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),parameters,1),"connect PipeWire output");
@@ -84,15 +93,19 @@ void PipewireOutput::state(void* data,pw_stream_state,pw_stream_state value,cons
 void PipewireOutput::format(void* data,uint32_t id,const spa_pod* value) noexcept {
   auto& self=*static_cast<PipewireOutput*>(data);if(id!=SPA_PARAM_Format)return;
   spa_audio_info_raw info{};uint32_t type=0,subtype=0;
-  if(!value || spa_format_parse(value,&type,&subtype)<0 || type!=SPA_MEDIA_TYPE_audio || subtype!=SPA_MEDIA_SUBTYPE_raw
-      || spa_format_audio_raw_parse(value,&info)<0 || info.format!=SPA_AUDIO_FORMAT_S16_LE
-      || info.rate!=self.layout_.sample_rate || info.channels!=self.layout_.channels)self.failure(-EINVAL);
+  bool parsed=value && spa_format_parse(value,&type,&subtype)>=0 && type==SPA_MEDIA_TYPE_audio && subtype==SPA_MEDIA_SUBTYPE_raw
+      && spa_format_audio_raw_parse(value,&info)>=0 && info.format==SPA_AUDIO_FORMAT_S16_LE
+      && info.rate==self.layout_.sample_rate && info.channels==self.output_channels_;
+  bool positions_ok=self.output_channels_!=2
+      || (!(info.flags & SPA_AUDIO_FLAG_UNPOSITIONED)
+          && info.position[0]==SPA_AUDIO_CHANNEL_FL && info.position[1]==SPA_AUDIO_CHANNEL_FR);
+  if(!parsed || !positions_ok)self.failure(-EINVAL);
   else self.format_ready_=true;
   self.signal();
 }
 void PipewireOutput::accept_buffer(pw_buffer* buffer){
   auto* spa=buffer->buffer;bool usable=spa && spa->n_datas==1 && spa->datas[0].data && spa->datas[0].chunk
-    && spa->datas[0].maxsize>=size_t(layout_.channels)*2;
+    && spa->datas[0].maxsize>=size_t(output_channels_)*2;
   auto* info=new BufferInfo{usable};buffer->user_data=info;
   if(usable)++usable_buffers_;else failure(-EINVAL);
   signal();
@@ -109,16 +122,32 @@ void PipewireOutput::processing(void* data) noexcept {static_cast<PipewireOutput
 void PipewireOutput::process() noexcept {
   auto* buffer=pw_stream_dequeue_buffer(stream_);if(!buffer)return;
   auto* info=static_cast<BufferInfo*>(buffer->user_data);
+  const size_t output_stride=size_t(output_channels_)*2;
   size_t bytes=0;
-  if(info && info->usable){auto& plane=buffer->buffer->datas[0];bytes=custody_->process(static_cast<uint8_t*>(plane.data),plane.maxsize,buffer->requested);
-    plane.chunk->offset=0;plane.chunk->stride=layout_.channels*2;plane.chunk->size=bytes;}
+  if(info && info->usable){
+    auto& plane=buffer->buffer->datas[0];
+    if(layout_.channels==1 && output_channels_==2){
+      const size_t max_frames=plane.maxsize/output_stride;
+      const size_t mono_bytes=custody_->process(static_cast<uint8_t*>(plane.data),max_frames*2,buffer->requested);
+      const size_t frames=mono_bytes/2;
+      auto* out=static_cast<uint8_t*>(plane.data);
+      for(size_t i=frames;i-->0;){
+        const uint8_t lo=out[i*2],hi=out[i*2+1];
+        out[i*4]=lo;out[i*4+1]=hi;out[i*4+2]=lo;out[i*4+3]=hi;
+      }
+      bytes=frames*output_stride;
+    } else {
+      bytes=custody_->process(static_cast<uint8_t*>(plane.data),plane.maxsize,buffer->requested);
+    }
+    plane.chunk->offset=0;plane.chunk->stride=uint32_t(output_stride);plane.chunk->size=uint32_t(bytes);
+  }
   else {
     // Rejected storage must not carry a stale payload description downstream.
     if(buffer->buffer)for(uint32_t i=0;i<buffer->buffer->n_datas;++i)
       if(auto* chunk=buffer->buffer->datas[i].chunk){chunk->offset=0;chunk->size=0;}
     error_=-EINVAL;completed(this);
   }
-  buffer->size=bytes/(size_t(layout_.channels)*2);
+  buffer->size=bytes/output_stride;
   int status=pw_stream_queue_buffer(stream_,buffer);if(status<0){error_=status;completed(this);}
 }
 void PipewireOutput::drained(void* data) noexcept {auto& self=*static_cast<PipewireOutput*>(data);self.drained_=true;self.signal();self.notify_(self.notify_data_);}

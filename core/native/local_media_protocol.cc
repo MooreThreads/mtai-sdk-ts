@@ -109,12 +109,12 @@ uint16_t kind(const Record& record) { return uint16_t(record.payload.index()+1);
 std::vector<uint8_t> encode(const Record& record) {
   Writer body;body.string(record.target.session);body.string(record.target.generation);body.string(record.target.attachment);
   std::visit([&](const auto& p){ fields(body,p); },record.payload);
-  Writer header;header.bytes={'D','2','L','M'};header.integer<uint16_t>(1);header.integer(kind(record));header.integer<uint64_t>(body.bytes.size());
+  Writer header;header.bytes={'D','2','L','M'};header.integer<uint16_t>(2);header.integer(kind(record));header.integer<uint64_t>(body.bytes.size());
   header.bytes.insert(header.bytes.end(),body.bytes.begin(),body.bytes.end());return header.bytes;
 }
 Record decode(const std::vector<uint8_t>& bytes) {
   Reader r{bytes};require(r.integer<uint32_t>()==0x4d4c3244,"unsupported protocol magic");
-  require(r.integer<uint16_t>()==1,"unsupported protocol version");auto code=r.integer<uint16_t>();
+  require(r.integer<uint16_t>()==2,"unsupported protocol version");auto code=r.integer<uint16_t>();
   auto length=r.integer<uint64_t>();require(length==bytes.size()-r.offset,"record length mismatch");
   Target target{r.string(),r.string(),r.string()};auto value=payload(r,code);
   require(r.offset==bytes.size(),"trailing record bytes");return {std::move(target),std::move(value)};

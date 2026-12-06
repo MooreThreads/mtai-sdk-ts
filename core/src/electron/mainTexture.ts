@@ -1,4 +1,6 @@
+import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import { ABGR8888, type AttachmentKey, type Layout, type LocalMediaRecord, type MediaFrame } from '../voice/localMediaProtocol'
+import { validateLayoutPair } from '../voice/localMediaState'
 import type { ResolvedOutputState } from '../voice/localMediaState'
 
 export type TextureIdentity = Readonly<AttachmentKey & { allocation: bigint, sequence: bigint }>
@@ -45,15 +47,19 @@ type Publication = {
  * is healthy renderer GPU-copy/draw work, never presentation or acoustics. */
 export class TextureOutput {
   private readonly target: AttachmentKey
-  private readonly layout: Readonly<Layout>
-  private current?: Publication
+  private readonly bindings = new Map<bigint, { layout: Readonly<Layout>, fd: number }>()
+  private publications = new Map<bigint, Publication>()
   private lastSequence = 0n
+  private appliedSequence = 0n
   private healthy = true
   private closing = false
   private closeAttempt?: Promise<void>
 
-  constructor(target: AttachmentKey, layout: Layout, private fd: number,
-    private frame: unknown, private textures: SharedTextures, private events: TextureEvents) {
+  constructor(target: AttachmentKey, bindings: readonly [{ layout: Layout, fd: number }, { layout: Layout, fd: number }],
+    private frame: unknown, private textures: SharedTextures, private events: TextureEvents,
+    private diagnostics?: TextureDiagnosticObserver, private monotonicNs?: () => bigint) {
+    validateLayoutPair(bindings[0].layout, bindings[1].layout)
+    for (const { layout, fd } of bindings) {
     if (!Number.isInteger(fd) || fd < 0 || layout.allocation <= 0n || layout.fourcc !== ABGR8888
       || layout.colorSpace !== 1 || ![1, 2].includes(layout.rowOrigin)
       || !Number.isInteger(layout.width) || layout.width <= 0 || layout.width > 0x7fffffff
@@ -64,33 +70,43 @@ export class TextureOutput {
       throw new Error('unsupported texture allocation')
     }
     for (const value of [layout.stride, layout.offset, layout.extent]) numeric(value)
-    this.target = Object.freeze({ ...target }); this.layout = Object.freeze({ ...layout })
+    this.bindings.set(layout.allocation, { layout: Object.freeze({ ...layout }), fd })
+    }
+    this.target = Object.freeze({ ...target })
   }
 
   async publish(frame: MediaFrame, state: ResolvedOutputState, phase: TexturePhase): Promise<void> {
     if (!this.healthy || this.closing) throw new Error('texture output closed')
-    if (this.current || frame.sequence !== this.lastSequence + 1n || frame.allocation !== this.layout.allocation) {
+    const binding = this.bindings.get(frame.allocation)
+    if (!binding || this.publications.has(frame.allocation) || frame.sequence !== this.lastSequence + 1n) {
       const error = new Error('unmatched or overlapping texture publication'); this.fail(error); throw error
     }
+    const { layout, fd } = binding
     const identity = Object.freeze({ ...this.target, allocation: frame.allocation, sequence: frame.sequence })
     const publication: Publication = { identity, state: Object.freeze({ ...state }), phase: Object.freeze({ ...phase }),
       sent: false, released: false, references: false, applied: false, acked: false, transfer: signal(), retirement: signal() }
-    this.current = publication; this.lastSequence = frame.sequence
+    this.publications.set(frame.allocation, publication); this.lastSequence = frame.sequence
     let failure: Error | undefined
     try {
+      textureDiagnostic(this.diagnostics, 'import.begin', identity, {}, this.monotonicNs)
       publication.imported = this.textures.importSharedTexture({ textureInfo: {
-        pixelFormat: 'rgba', codedSize: { width: this.layout.width, height: this.layout.height },
-        visibleRect: { x: 0, y: 0, width: this.layout.width, height: this.layout.height },
+        pixelFormat: 'rgba', codedSize: { width: layout.width, height: layout.height },
+        visibleRect: { x: 0, y: 0, width: layout.width, height: layout.height },
         colorSpace: { primaries: 'bt709', transfer: 'srgb', matrix: 'rgb', range: 'full' },
-        handle: { nativePixmap: { planes: [{ fd: this.fd, stride: numeric(this.layout.stride),
-          offset: numeric(this.layout.offset), size: numeric(this.layout.extent) }],
-          modifier: this.layout.modifier.toString(), supportsZeroCopyWebGpuImport: false } },
+        handle: { nativePixmap: { planes: [{ fd, stride: numeric(layout.stride),
+          offset: numeric(layout.offset), size: numeric(layout.extent) }],
+          modifier: layout.modifier.toString(), supportsZeroCopyWebGpuImport: false } },
       }, allReferencesReleased: () => {
         if (publication.references) { this.fail(new Error('duplicate all-reference release')); return }
-        publication.references = true; publication.retirement.resolve(); this.progress(publication)
+        publication.references = true; publication.retirement.resolve()
+        textureDiagnostic(this.diagnostics, 'references.released', identity, {}, this.monotonicNs)
+        this.progress(publication)
       } })
+      textureDiagnostic(this.diagnostics, 'import.end', identity, {}, this.monotonicNs)
+      textureDiagnostic(this.diagnostics, 'transfer.begin', identity, {}, this.monotonicNs)
       await this.textures.sendSharedTexture({ frame: this.frame, importedSharedTexture: publication.imported },
-        Object.freeze({ identity, rowOrigin: this.layout.rowOrigin }))
+        Object.freeze({ identity, rowOrigin: layout.rowOrigin }))
+      textureDiagnostic(this.diagnostics, 'transfer.end', identity, {}, this.monotonicNs)
       publication.sent = true
     } catch (error) { failure = errorOf(error); this.fail(failure) }
     // Failed transfer is cleanup, not permission to reuse. Never release main's
@@ -108,7 +124,7 @@ export class TextureOutput {
    * with native CLOCK_MONOTONIC at receipt, not renderer/producer clocks. */
   submitted(identity: TextureIdentity, ok: boolean, receiptNs: bigint): void {
     if (!this.healthy || this.closing) return
-    const publication = this.current
+    const publication = this.publications.get(identity.allocation)
     if (!publication || !same(identity, publication.identity) || ok !== true
       || typeof receiptNs !== 'bigint' || receiptNs <= 0n || publication.receipt !== undefined) {
       this.fail(new Error('unmatched or unhealthy texture submission')); return
@@ -129,18 +145,25 @@ export class TextureOutput {
   }
 
   private async retire(): Promise<void> {
-    const publication = this.current
-    if (!publication) return
-    const retry = publication.releaseFailure
-    await publication.transfer.promise
-    if (publication.releaseFailure && !retry) throw publication.releaseFailure
-    if (publication.imported && !publication.released) this.release(publication)
-    await publication.retirement.promise
-    if (this.current === publication) this.current = undefined
+    let failure: unknown
+    await Promise.all([...this.publications.values()].map(async publication => {
+      const retry = publication.releaseFailure
+      try {
+        await publication.transfer.promise
+        if (publication.releaseFailure && !retry) throw publication.releaseFailure
+        if (publication.imported && !publication.released) this.release(publication)
+        await publication.retirement.promise
+        if (this.publications.get(publication.identity.allocation) === publication) this.publications.delete(publication.identity.allocation)
+      } catch (error) { failure ??= error }
+    }))
+    if (failure) throw failure
   }
 
   private release(publication: Publication) {
-    try { publication.imported!.release(); publication.released = true; publication.releaseFailure = undefined }
+    try {
+      publication.imported!.release(); publication.released = true; publication.releaseFailure = undefined
+      textureDiagnostic(this.diagnostics, 'main.release.complete', publication.identity, {}, this.monotonicNs)
+    }
     catch (error) { publication.releaseFailure = errorOf(error); throw error }
   }
   private fail(error: Error) {
@@ -149,22 +172,28 @@ export class TextureOutput {
     try { this.events.failed(error) } catch { /* observer cannot authorize reuse */ }
   }
   private progress(publication: Publication) {
-    if (!this.healthy || this.closing || this.current !== publication
-      || !publication.sent || !publication.released || publication.receipt === undefined) return
+    if (!this.healthy || this.closing || this.publications.get(publication.identity.allocation) !== publication) return
     try {
-      if (!publication.applied) {
-        publication.applied = true
-        this.events.applied(Object.freeze({ identity: publication.identity, state: publication.state }))
+      // Transfer completions can race; output observations cannot overtake.
+      while (this.healthy && !this.closing) {
+        const next = [...this.publications.values()].find(item => item.identity.sequence === this.appliedSequence + 1n)
+        if (!next || !next.sent || !next.released || next.receipt === undefined) break
+        next.applied = true; this.appliedSequence = next.identity.sequence
+        this.events.applied(Object.freeze({ identity: next.identity, state: next.state }))
       }
-      if (!this.healthy || this.closing || this.current !== publication || !publication.references || publication.acked) return
-      publication.acked = true
-      // Clear before callback: successful ACK can synchronously admit the next
-      // publication. A throwing sender fails, never retries or fabricates ACK.
-      this.current = undefined
-      this.events.reuse({ kind: 'reuseAck', target: this.target, sequence: publication.identity.sequence,
-        allocation: publication.identity.allocation, submissionReceiptNs: publication.receipt,
-        phaseOriginNs: publication.phase.originNs, phaseRevision: publication.phase.revision,
-        phaseEffectiveFrame: publication.identity.sequence })
+      for (const owned of [...this.publications.values()]) {
+        if (!this.healthy || this.closing) return
+        if (!owned.applied || !owned.references || owned.acked) continue
+        owned.acked = true
+        // Free only this allocation. The other may still be retained by GPU.
+        this.publications.delete(owned.identity.allocation)
+        textureDiagnostic(this.diagnostics, 'reuse.send.begin', owned.identity, {}, this.monotonicNs)
+        this.events.reuse({ kind: 'reuseAck', target: this.target, sequence: owned.identity.sequence,
+          allocation: owned.identity.allocation, submissionReceiptNs: owned.receipt!,
+          phaseOriginNs: owned.phase.originNs, phaseRevision: owned.phase.revision,
+          phaseEffectiveFrame: owned.identity.sequence })
+        textureDiagnostic(this.diagnostics, 'reuse.send.end', owned.identity, {}, this.monotonicNs)
+      }
     } catch (error) { this.fail(errorOf(error)) }
   }
 }

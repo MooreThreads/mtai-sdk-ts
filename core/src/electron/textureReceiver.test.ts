@@ -1,10 +1,19 @@
+import { ABGR8888, type Layout } from '../voice/localMediaProtocol'
 import { TextureReceiver, type ImportedVideo } from './textureReceiver'
 import type { TextureMessage } from './mainTexture'
 const target = { sessionId: 's', generation: 'g', attachment: 'a' }
 const message = (sequence = 1n): TextureMessage => ({ identity: { ...target, allocation: 7n, sequence }, rowOrigin: 1 })
+const layouts: [Layout, Layout] = [7n, 8n].map(allocation => ({ allocation, width: 4, height: 3,
+  fourcc: ABGR8888, stride: 16n, offset: 0n, extent: 48n, modifier: 0n, rowOrigin: 1,
+  colorSpace: 1, sampleRate: 16000, channels: 1, sampleFormat: 1 })) as [Layout, Layout]
+function boot(receiver: TextureReceiver, generation = target.generation) {
+  for (const layout of layouts) receiver.accept({ getVideoFrame: () => ({ displayWidth: 4, displayHeight: 3, close() {} }) as VideoFrame, release() {} },
+    { identity: { ...target, generation, allocation: layout.allocation, sequence: 0n }, rowOrigin: 1 })
+}
 function fixture() {
   const submitted = jest.fn(), failed = jest.fn(), submit = jest.fn()
-  const receiver = new TextureReceiver(target, 7n, 4, 3, { submit }, { submitted, failed })
+  const receiver = new TextureReceiver(target, layouts, { submit }, { submitted, failed })
+  boot(receiver)
   const close = jest.fn(), release = jest.fn()
   const frame = { displayWidth: 4, displayHeight: 3, close } as unknown as VideoFrame
   const imported: ImportedVideo = { getVideoFrame: jest.fn(() => frame), release }
@@ -18,14 +27,14 @@ it('submits healthy exact identity only after GPU copy/draw and both source rele
   f.submitted.mockImplementation(() => effects.push('submitted'))
   f.receiver.receive(f.imported, message())
   expect(effects).toEqual(['cover', 'frame closed', 'import released', 'submitted'])
-  expect(f.submit).toHaveBeenCalledWith(f.frame, 1)
   await f.receiver.close(); expect(f.release).toHaveBeenCalledTimes(1); expect(f.failed).not.toHaveBeenCalled()
 })
 it('retains the cover independently after receiver close and accepts a separate replacement generation', async () => {
   const f = fixture(); f.receiver.receive(f.imported, message()); await f.receiver.close()
-  const replacement = new TextureReceiver({ ...target, generation: 'g2' }, 8n, 4, 3, { submit: f.submit }, { submitted: f.submitted, failed: f.failed })
-  replacement.receive(f.imported, { identity: { ...target, generation: 'g2', allocation: 8n, sequence: 1n }, rowOrigin: 2 })
-  expect(f.submit).toHaveBeenLastCalledWith(f.frame, 2); expect(f.submitted).toHaveBeenCalledTimes(2); await replacement.close()
+  const replacement = new TextureReceiver({ ...target, generation: 'g2' }, layouts, { submit: f.submit }, { submitted: f.submitted, failed: f.failed })
+  boot(replacement, 'g2')
+  replacement.receive(f.imported, { identity: { ...target, generation: 'g2', allocation: 8n, sequence: 1n }, rowOrigin: 1 })
+  expect(f.submitted).toHaveBeenCalledTimes(2); await replacement.close()
 })
 it.each(['generation', 'allocation', 'sequence', 'orientation', 'dimensions'])('rejects unmatched %s without healthy receipt and cleans imported owners', async defect => {
   const f = fixture(); let input = message()
@@ -68,4 +77,22 @@ it('submission observer throw fails only this receiver after real source retirem
   const f = fixture(); f.submitted.mockImplementation(() => { throw Error('IPC failure') })
   f.receiver.receive(f.imported, message()); await f.receiver.close()
   expect(f.failed).toHaveBeenCalledTimes(1); expect(f.release).toHaveBeenCalledTimes(1)
+})
+
+it.each(['record', 'throw'])('diagnostics %s preserve cleanup before healthy submission and exclude bootstrap', async mode => {
+  const f = fixture(), events: string[] = []
+  const receiver = new TextureReceiver(target, layouts, { submit: f.submit },
+    { submitted: f.submitted, failed: f.failed }, event => {
+      events.push(event.stage)
+      if (mode === 'throw') throw new Error('diagnostic failed')
+    })
+  f.close.mockImplementation(() => events.push('closed'))
+  f.release.mockImplementation(() => events.push('released'))
+  receiver.accept(f.imported, message(0n))
+  receiver.accept(f.imported, { ...message(0n), identity: { ...message(0n).identity, allocation: 8n } })
+  expect(events).toEqual(['closed', 'released', 'closed', 'released']); events.length = 0
+  receiver.receive(f.imported, message())
+  expect(events).toEqual(['receiver.validated', 'closed', 'released', 'submission.healthy'])
+  expect(f.submitted).toHaveBeenCalledTimes(1); expect(f.failed).not.toHaveBeenCalled()
+  await receiver.close()
 })

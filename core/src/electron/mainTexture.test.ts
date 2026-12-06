@@ -1,3 +1,4 @@
+import type { TextureDiagnosticObserver, TextureDiagnostic } from './diagnostics'
 import { TextureOutput, type SharedTextures, type TextureIdentity, type TextureMessage, type TextureEvents } from './mainTexture'
 import { ABGR8888, type Layout, type MediaFrame, type LocalMediaRecord } from '../voice/localMediaProtocol'
 const target = { sessionId: 's', generation: 'g', attachment: 'a' }
@@ -9,7 +10,7 @@ const frame = (sequence = 1n): MediaFrame => ({ sequence, allocation: 7n, render
 const phase = { originNs: 9007199254740993n, revision: 2n }
 const signal = () => { let resolve!: () => void, reject!: (error: Error) => void
   const promise = new Promise<void>((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
-function fixture(overrides: Partial<TextureEvents> = {}, inputLayout = layout) {
+function fixture(overrides: Partial<TextureEvents> = {}, inputLayout = layout, diagnostics?: TextureDiagnosticObserver) {
   const transfers: ReturnType<typeof signal>[] = [], references: (() => void)[] = [], messages: TextureMessage[] = []
   const releases: jest.Mock[] = [], imports: Parameters<SharedTextures['importSharedTexture']>[0][] = []
   const applied: unknown[] = [], reuse: LocalMediaRecord[] = [], failures: Error[] = []
@@ -18,9 +19,11 @@ function fixture(overrides: Partial<TextureEvents> = {}, inputLayout = layout) {
       const release = jest.fn(); releases.push(release); return { release } },
     sendSharedTexture(_options, message) { messages.push(message); const transfer = signal(); transfers.push(transfer); return transfer.promise },
   }
-  const output = new TextureOutput(target, inputLayout, 42, 'main-frame', textures, {
+  const output = new TextureOutput(target, [
+    { layout: inputLayout, fd: 42 }, { layout: { ...inputLayout, allocation: 8n }, fd: 43 },
+  ], 'main-frame', textures, {
     applied: value => applied.push(value), reuse: value => reuse.push(value), failed: error => failures.push(error), ...overrides,
-  })
+  }, diagnostics, () => 99n)
   return { output, textures, imports, transfers, references, releases, messages, applied, reuse, failures }
 }
 const identity = (value: ReturnType<typeof fixture>, index = 0): TextureIdentity => value.messages[index].identity
@@ -42,6 +45,32 @@ it.each(['reference-first', 'submission-first', 'send-first'])('qualifies reuse 
   await f.output.close(); expect(f.failures).toHaveLength(0)
 })
 
+it.each(['record','throw'])('ACK join diagnostics %s without changing prerequisite authority', async mode=>{
+ const observed:TextureDiagnostic[]=[]
+ const f=fixture({},layout,event=>{observed.push(event);if(mode==='throw')throw Error('observer')})
+ const pending=f.output.publish(frame(),state,phase)
+ f.output.submitted(identity(f),true,123n)
+ f.transfers[0].resolve();await pending
+ expect(f.reuse).toEqual([])
+ expect(observed.some(e=>e.stage==='main.release.complete')).toBe(true)
+ expect(observed.some(e=>e.stage==='reuse.send.begin')).toBe(false)
+ f.references[0]()
+ expect(f.reuse).toHaveLength(1);expect(f.failures).toEqual([])
+ const stages=observed.map(e=>e.stage)
+ expect(stages.indexOf('reuse.send.begin')).toBeGreaterThan(stages.indexOf('references.released'))
+ expect(stages.indexOf('reuse.send.end')).toBeGreaterThan(stages.indexOf('reuse.send.begin'))
+ for(const e of observed){expect(e.identity).toEqual(identity(f));expect(e.detail.monotonicNs).toBe('99')}
+ await f.output.close()
+})
+it('failed ACK submission has a begin diagnostic but cannot report successful send',async()=>{
+ const observed:TextureDiagnostic[]=[]
+ const f=fixture({reuse(){throw Error('send')}},layout,event=>observed.push(event))
+ const pending=f.output.publish(frame(),state,phase)
+ f.output.submitted(identity(f),true,123n);f.transfers[0].resolve();await pending;f.references[0]()
+ expect(observed.some(e=>e.stage==='reuse.send.begin')).toBe(true)
+ expect(observed.some(e=>e.stage==='reuse.send.end')).toBe(false)
+ expect(f.failures).toHaveLength(1);await f.output.close()
+})
 it('uses fresh imports and forwards row orientation without silently flipping pixels', async () => {
   const f = fixture({}, { ...layout, rowOrigin: 2 })
   for (const seq of [1n, 2n]) {
@@ -164,6 +193,72 @@ it.each([
   { stride: 0x100000000n, extent: 0x100000000n * 3n },
 ])('rejects fields outside Electron destination integer ranges', changes => {
   expect(() => fixture({}, { ...layout, offset: 0n, ...changes })).toThrow('unsupported')
+})
+
+it('holds two independent publications, preserves observation order, and permits reverse ACKs', async () => {
+  const f = fixture()
+  const first = f.output.publish(frame(), state, phase)
+  const second = f.output.publish({ ...frame(2n), allocation: 8n }, { turnId: 'B2', audioActive: true }, phase)
+  expect(f.imports.map(item => item.textureInfo.handle.nativePixmap.planes[0].fd)).toEqual([42, 43])
+  f.output.submitted(identity(f, 1), true, 124n)
+  f.transfers[1].resolve(); f.references[1](); await second
+  expect(f.applied).toEqual([]); expect(f.reuse).toEqual([])
+  f.output.submitted(identity(f), true, 123n)
+  f.transfers[0].resolve(); await first
+  expect(f.applied).toEqual([
+    { identity: identity(f), state },
+    { identity: identity(f, 1), state: { turnId: 'B2', audioActive: true } },
+  ])
+  expect(f.reuse.map(record => record.kind === 'reuseAck' && record.sequence)).toEqual([2n])
+  // B can be reused while A remains genuinely retained.
+  const third = f.output.publish({ ...frame(3n), allocation: 8n }, state, phase)
+  f.output.submitted(identity(f, 2), true, 125n)
+  f.transfers[2].resolve(); await third; f.references[2]()
+  f.references[0]()
+  expect(f.reuse.map(record => record.kind === 'reuseAck' && record.sequence)).toEqual([2n, 3n, 1n])
+  expect(f.failures).toEqual([]); await f.output.close()
+})
+
+it('two outstanding close joins each independent transfer and GPU reference without reuse', async () => {
+ const f=fixture(),one=f.output.publish(frame(),state,phase),two=f.output.publish({...frame(2n),allocation:8n},state,phase)
+ let closed=false;const closing=f.output.close().then(()=>{closed=true})
+ f.transfers[0].resolve();await one;f.references[0]();await Promise.resolve()
+ expect(closed).toBe(false);expect(f.releases[1]).not.toHaveBeenCalled()
+ f.transfers[1].resolve();await two;await Promise.resolve();expect(closed).toBe(false)
+ f.references[1]();await closing
+ expect(f.releases.every(release=>release.mock.calls.length===1)).toBe(true)
+ expect(f.applied).toEqual([]);expect(f.reuse).toEqual([])
+})
+
+it('two-owner release failure still joins the other owner and retains failed cleanup for explicit retry', async () => {
+ const f=fixture(),one=f.output.publish(frame(),state,phase),two=f.output.publish({...frame(2n),allocation:8n},state,phase)
+ f.releases[0].mockImplementationOnce(()=>{throw Error('A release failed')})
+ f.transfers[0].resolve();await expect(one).rejects.toThrow('A release failed')
+ f.references[0]();let closed=false
+ const closing=f.output.close().then(()=>{closed=true})
+ await Promise.resolve();expect(closed).toBe(false)
+ f.transfers[1].resolve();await two;await Promise.resolve();expect(closed).toBe(false)
+ f.references[1]();await closing
+ expect(f.releases[0]).toHaveBeenCalledTimes(2);expect(f.releases[1]).toHaveBeenCalledTimes(1)
+ expect(f.applied).toEqual([]);expect(f.reuse).toEqual([])
+})
+
+it('close from the first applied observer suppresses the second ready observation and both ACKs', async () => {
+ const observed:bigint[]=[];let closing!:Promise<void>
+ const f=fixture({applied(value){observed.push(value.identity.sequence);closing=f.output.close()}})
+ const one=f.output.publish(frame(),state,phase),two=f.output.publish({...frame(2n),allocation:8n},state,phase)
+ f.output.submitted(identity(f,1),true,124n);f.transfers[1].resolve();f.references[1]();await two
+ f.output.submitted(identity(f),true,123n);f.references[0]();f.transfers[0].resolve();await one;await closing
+ expect(observed).toEqual([1n]);expect(f.reuse).toEqual([])
+})
+
+it('never overwrites an occupied allocation even when the other slot exists', async () => {
+  const f = fixture()
+  const first = f.output.publish(frame(), state, phase)
+  await expect(f.output.publish(frame(2n), state, phase)).rejects.toThrow('overlapping')
+  expect(f.imports).toHaveLength(1)
+  f.transfers[0].resolve(); await first; f.references[0](); await f.output.close()
+  expect(f.reuse).toEqual([])
 })
 
 it('rejects Electron-unrepresentable layout fields rather than narrowing', () => {

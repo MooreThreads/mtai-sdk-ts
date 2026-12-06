@@ -5,6 +5,7 @@
 #include <uv.h>
 #include <deque>
 #include <functional>
+#include <set>
 #include <memory>
 
 namespace mtai::avatar {
@@ -48,8 +49,9 @@ class LocalConnection : public std::enable_shared_from_this<LocalConnection> {
   Target target_;
   ConnectionEvents events_;
   OutputResolver resolver_;
-  std::optional<Layout> layout_;
-  bool accepted_=false,closing_=false,eos_received_=false,eos_emitted_=false,eof_=false;
+  std::map<uint64_t,Layout> layouts_;
+  std::set<uint64_t> accepted_;
+  bool closing_=false,eos_received_=false,eos_emitted_=false,eof_=false;
   bool poll_initialized_=false,timer_initialized_=false;
   unsigned closing_handles_=0;
   uv_poll_t poll_{};

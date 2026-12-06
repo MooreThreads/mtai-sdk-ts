@@ -4,7 +4,7 @@ import { decodeLocalMedia, encodeLocalMedia, LocalMediaProtocolError, type Local
 
 type Vector = { name: string, kind: LocalMediaRecord['kind'], target: LocalMediaRecord['target'],
   fields: Record<string, unknown>, hex: string }
-const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/local-media-v1.json'), 'utf8')) as {
+const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/local-media-v2.json'), 'utf8')) as {
   u64Fields: string[], vectors: Vector[],
 }
 function record(vector: Vector): LocalMediaRecord {
@@ -28,7 +28,7 @@ test.each(fixture.vectors.map(v => [v.name, v] as const))('independent wire byte
 function invalid(defect: string) {
   let data = Buffer.from(fixture.vectors[0].hex, 'hex')
   if (defect === 'magic') data[0] ^= 1
-  else if (defect === 'version') data[4] = 2
+  else if (defect === 'version') data[4] = 1
   else if (defect === 'kind') data[6] = 99
   else if (defect === 'length') data[8] ^= 1
   else if (defect === 'header') return data.subarray(0, 15)

@@ -1,3 +1,4 @@
+import type { TextureDiagnosticObserver } from './diagnostics'
 import { notifySubscriber } from '../events'
 import type { AvatarAttachment, AvatarMediaEvent, AvatarMediaHost } from '../voice/avatarMediaHost'
 import type { AttachmentKey, Layout } from '../voice/localMediaProtocol'
@@ -28,11 +29,12 @@ function wait() { let resolve!: () => void, reject!: (error: Error) => void
 
 /** One host for the existing main window. Renderer messages never choose the
  * socket path, native addon, FD, or arbitrary native operations. */
-export function installAvatarHost(window: AvatarWindow, options: { socketPath: string, nativeAddonPath: string },
+export function installAvatarHost(window: AvatarWindow, options: { socketPath: string, nativeAddonPath: string, diagnostics?: TextureDiagnosticObserver },
   ports: MainPorts = require('electron'), native: AvatarNative = require(options.nativeAddonPath)) : AvatarMediaHost {
   const listeners = new Set<(event: AvatarMediaEvent) => void>()
   let runtime: AttachmentRuntime | undefined, disposed = false, pendingTarget: AttachmentKey | undefined
-  let prepared: ReturnType<typeof wait> | undefined, accepted: ReturnType<typeof wait> | undefined, retired: ReturnType<typeof wait> | undefined
+  let prepared: ReturnType<typeof wait> | undefined, retired: ReturnType<typeof wait> | undefined
+  const accepted = new Map<bigint, ReturnType<typeof wait>>()
   let unavailable = false, documentFailed = false, destinationDestroyed = false
   let navigatingDocument = false, bridgeChallenge: string | undefined, documentRevision = 0
   let documentReady = wait(); documentReady.resolve()
@@ -47,7 +49,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   }
   const trusted = (event: MainEvent) => event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
   const onPrepared = (event: MainEvent, value: { target: AttachmentKey }) => { if (trusted(event) && same(value?.target, pendingTarget)) prepared?.resolve() }
-  const onAccepted = (event: MainEvent, value: { target: AttachmentKey }) => { if (trusted(event) && same(value?.target, pendingTarget)) accepted?.resolve() }
+  const onAccepted = (event: MainEvent, value: { target: AttachmentKey, allocation: bigint }) => { if (trusted(event) && same(value?.target, pendingTarget)) accepted.get(value.allocation)?.resolve() }
   const onRetired = (event: MainEvent, value: { target: AttachmentKey }) => { if (trusted(event) && same(value?.target, pendingTarget)) retired?.resolve() }
   const onSubmitted = (event: MainEvent, value: { identity: TextureIdentity, ok: boolean }) => {
     if (trusted(event) && same(value?.identity, pendingTarget)) runtime?.submitted(value.identity, value.ok)
@@ -57,7 +59,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     if (trusted(event) && same(value?.target, pendingTarget)) fail(new Error(value.message))
   }
   const fail = (error: Error) => {
-    prepared?.reject(error); accepted?.reject(error); retired?.reject(error)
+    prepared?.reject(error); for (const pending of accepted.values()) pending.reject(error); retired?.reject(error)
     try { if (runtime) emit({ type: 'failed', generation: runtime.attachment.generation, error }) }
     finally { void closeCurrent().catch(() => {}) }
   }
@@ -131,25 +133,28 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
       requestedGeneration = attachment.generation
       await closeCurrent()
       if (disposed || operation !== revision) throw new Error('avatar attachment superseded')
-      prepared = accepted = retired = undefined
+      prepared = retired = undefined; accepted.clear()
       pendingTarget = { sessionId: attachment.dh2dSessionId, generation: attachment.generation, attachment: attachment.attachment }
       const destination = {
         get frame() { return window.webContents.mainFrame },
-        async prepare(target: AttachmentKey, layout: Layout) {
+        async prepare(target: AttachmentKey, layouts: readonly [Layout, Layout]) {
           if (documentFailed) throw new Error('avatar renderer unavailable')
           prepared = wait()
           await Promise.race([documentReady.promise, prepared.promise])
           if (unavailable) throw new Error('avatar renderer unavailable')
-          window.webContents.send(avatarChannels.prepare, { target, layout }); return prepared.promise
+          window.webContents.send(avatarChannels.prepare, { target, layouts }); return prepared.promise
         },
-        accepted(_target: AttachmentKey) { accepted = wait(); return accepted.promise },
+        accepted(_target: AttachmentKey, allocation: bigint) {
+          const pending = wait(); accepted.set(allocation, pending); return pending.promise
+        },
         retire(target: AttachmentKey) {
-          prepared?.reject(new Error('avatar preparation retired')); accepted?.reject(new Error('avatar preparation retired'))
+          prepared?.reject(new Error('avatar preparation retired'))
+          for (const pending of accepted.values()) pending.reject(new Error('avatar preparation retired'))
           if (unavailable || !prepared) return Promise.resolve()
           retired = wait(); window.webContents.send(avatarChannels.retire, target); return retired.promise
         },
       }
-      runtime = new AttachmentRuntime(attachment, options.socketPath, native, ports.sharedTexture, destination, emit)
+      runtime = new AttachmentRuntime(attachment, options.socketPath, native, ports.sharedTexture, destination, emit, options.diagnostics)
       return runtime.attach()
     },
     async stop(request) {

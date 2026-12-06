@@ -1,8 +1,10 @@
+import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import type { TextureIdentity, TextureMessage } from './mainTexture'
-import type { AttachmentKey } from '../voice/localMediaProtocol'
+import { validateLayoutPair } from '../voice/localMediaState'
+import type { AttachmentKey, Layout } from '../voice/localMediaProtocol'
 
 export interface ImportedVideo { getVideoFrame(): VideoFrame, release(): void }
-export interface FrameCover { submit(frame: VideoFrame, rowOrigin: number): void, checkReady?(): void }
+export interface FrameCover { submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void, checkReady?(): void }
 export interface ReceiverEvents { submitted(identity: TextureIdentity): void, failed(error: Error): void }
 const errorOf = (value: unknown) => value instanceof Error ? value : new Error(String(value))
 
@@ -19,8 +21,14 @@ export class TextureReceiver {
   private uncertain: { imported: ImportedVideo, frame?: VideoFrame, error: Error }[] = []
   private pendingClose?: { promise: Promise<void>, resolve(): void, reject(error: Error): void }
 
-  constructor(target: AttachmentKey, private allocation: bigint,
-    private width: number, private height: number, private cover: FrameCover, private events: ReceiverEvents) {
+  private layouts = new Map<bigint, Layout>()
+  private accepted = new Set<bigint>()
+
+  constructor(target: AttachmentKey, layouts: readonly [Layout, Layout],
+    private cover: FrameCover, private events: ReceiverEvents,
+    private diagnostics?: TextureDiagnosticObserver) {
+    validateLayoutPair(layouts[0], layouts[1])
+    for (const layout of layouts) this.layouts.set(layout.allocation, layout)
     this.target = Object.freeze({ ...target })
   }
 
@@ -39,21 +47,26 @@ export class TextureReceiver {
     let frame: VideoFrame | undefined, error: Error | undefined
     try {
       const id = message.identity
+      const layout = this.layouts.get(id.allocation)
       if (this.closed || !this.healthy || id.sessionId !== this.target.sessionId || id.generation !== this.target.generation
-        || id.attachment !== this.target.attachment || id.allocation !== this.allocation
-        || id.sequence !== (bootstrap ? 0n : this.sequence + 1n) || ![1, 2].includes(message.rowOrigin)) throw new Error('unmatched texture receive')
+        || id.attachment !== this.target.attachment || !layout
+        || (bootstrap ? this.accepted.has(id.allocation) : this.accepted.size !== 2)
+        || id.sequence !== (bootstrap ? 0n : this.sequence + 1n) || message.rowOrigin !== layout.rowOrigin) throw new Error('unmatched texture receive')
+      if (!bootstrap) textureDiagnostic(this.diagnostics, 'receiver.validated', id)
       if (bootstrap) this.cover.checkReady?.()
       frame = imported.getVideoFrame()
-      if (frame.displayWidth !== this.width || frame.displayHeight !== this.height) throw new Error('unexpected texture dimensions')
-      if (!bootstrap) this.cover.submit(frame, message.rowOrigin)
+      if (frame.displayWidth !== layout.width || frame.displayHeight !== layout.height) throw new Error('unexpected texture dimensions')
+      if (!bootstrap) this.cover.submit(frame, message.rowOrigin, message.identity)
     } catch (caught) { error = errorOf(caught); this.fail(error) }
     // Independent obligations; neither failure may skip the other release.
     try { if (frame) { frame.close(); frame = undefined } }
     catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, frame, error }); this.fail(error) }
     try { imported.release() }
     catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error) }
+    if (bootstrap && !error && this.healthy && !this.closed) this.accepted.add(message.identity.allocation)
     if (!bootstrap && !error && this.healthy && !this.closed) {
       this.sequence = message.identity.sequence
+      textureDiagnostic(this.diagnostics, 'submission.healthy', message.identity)
       try { this.events.submitted(Object.freeze({ ...message.identity })) }
       catch (caught) { error = errorOf(caught); this.fail(error) }
     }

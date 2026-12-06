@@ -5,6 +5,7 @@ import { createVoiceMessageAdapter, PROTOCOL_VERSION } from './adapter'
 import { createVoiceInputControl } from './inputControl'
 import { createVoiceMicrophone, type VoiceMicrophone } from './microphone'
 import { createConversationBinding, type ConversationBinding } from './conversationBinding'
+import { createSnapshotObservation } from './sessionSnapshot'
 import { createTurnTransitionTracker } from './turnTransition'
 import { VoiceProtocolError, voiceClientWebSocketUrl, sendVoiceClientMessage,
   isFrontendToolCall, isSerializedFrontendToolResult, sanitizeFrontendToolResult, FRONTEND_TOOL_FAILURE } from './conversationProtocol'
@@ -15,6 +16,14 @@ export type ConversationEvents = {
   /** Notification only; paired avatar audio belongs exclusively to mediaHost. */
   audio: unknown,
   mediaStatus: AvatarStatus,
+  serviceNegotiated: boolean,
+}
+
+function commandFailed(message: { type: string, [key: string]: any }): boolean {
+  if (message.type === 'error' || message.ok === false || message.error) return true
+  const status = message.status ?? message.result
+  if (typeof status === 'string') return /^(failed|failure|error|refused|rejected|denied)$/i.test(status)
+  return status?.ok === false || Boolean(status?.error)
 }
 
 /** Internal SDK seam. Public session/React integration supplies these owners;
@@ -40,9 +49,20 @@ export type ConversationOptions = {
  */
 export function createConversationConnection(options: ConversationOptions) {
   const sessionId = options.voice.sessionId
-  const ws = (options.socketFactory ?? (url => new WebSocket(url)))(
-    voiceClientWebSocketUrl(options.voice.interaction_endpoint, options.videoId, sessionId),
-  )
+  const url = new URL(voiceClientWebSocketUrl(options.voice.interaction_endpoint, options.videoId, sessionId))
+  url.searchParams.set('service_snapshot', 'v1')
+  const ws = (options.socketFactory ?? (address => new WebSocket(address)))(url.toString())
+  const snapshots = createSnapshotObservation()
+  let acknowledgedEpoch: string | undefined
+  let acknowledgedGeneration = -1
+  const outputGeneration = new Map<string, number>()
+  const pendingSubmissions = new Map<string, {
+    reply: 'text.accepted' | 'command.result', resolve: () => void, reject: (error: Error) => void,
+  }>()
+  const rejectPendingSubmissions = (error: Error) => {
+    for (const pending of pendingSubmissions.values()) pending.reject(error)
+    pendingSubmissions.clear()
+  }
   const evt = events<ConversationEvents>()
   let disposed = false, protocolConfirmed = false, startSent = false
   let canonical: string | undefined
@@ -66,7 +86,13 @@ export function createConversationConnection(options: ConversationOptions) {
   function sendFrame(data: string | Uint8Array) {
     if (disposed) return
     if (ws.readyState !== 1 || !protocolConfirmed) outbound.push(data)
-    else ws.send(data)
+    else {
+      if (adapter.serviceNegotiated() && adapter.serviceState()?.status !== 'ready') {
+        const type = typeof data === 'string' ? JSON.parse(data).type : undefined
+        if (!['audio.input.released', 'capture.ended', 'playback.ended'].includes(type)) return
+      }
+      ws.send(data)
+    }
   }
   const adapter = createVoiceMessageAdapter({ sessionId, onClientSend: frame => sendFrame(JSON.stringify(frame)) })
   const input = createVoiceInputControl({ sessionId,
@@ -77,7 +103,7 @@ export function createConversationConnection(options: ConversationOptions) {
     return createVoiceMicrophone({ audioInput: true, logger: options.logger, onPcm, onLost })
   } })
   const ownedBinding = !options.binding && options.voice.wechatPluginEndpoint
-    ? createConversationBinding(options.voice.wechatPluginEndpoint, options.bindingContainer) : undefined
+    ? createConversationBinding(options.voice.wechatPluginEndpoint, options.bindingContainer, options.logger) : undefined
   const toolHandler = options.voice.frontendToolHandler ?? options.binding?.handler ?? ownedBinding?.handler
 
   function setMediaStatus(status: AvatarStatus) {
@@ -116,11 +142,12 @@ export function createConversationConnection(options: ConversationOptions) {
     catch (error) { operation = Promise.reject(error) }
     return ownStop(operation, request.generation)
   }
-  function acknowledge(turnId: string) {
-    if (disposed || reported.has(turnId)) return
+  function acknowledge(turnId: string, applied = false) {
+    if (disposed || reported.has(turnId) || (adapter.serviceNegotiated() && !accepted.has(turnId))) return
     reported.add(turnId)
     accepted.delete(turnId)
-    sendFrame(JSON.stringify(adapter.playbackEnded(turnId)))
+    const frame = adapter.playbackEnded(turnId)
+    sendFrame(JSON.stringify(applied && adapter.serviceNegotiated() ? { ...frame, disposition: 'played' } : frame))
   }
   function observeMedia(event: AvatarMediaEvent) {
     if (disposed || event.generation !== target?.generation) return
@@ -132,7 +159,7 @@ export function createConversationConnection(options: ConversationOptions) {
     // Commit the already-applied observation before readiness subscribers can
     // detach/remount the view; they cannot retroactively unplay a valid A→B.
     const { endedTurnId, observedTurnId } = tracker.observe(event.turnId ? [event.turnId] : [])
-    if (endedTurnId !== undefined) acknowledge(endedTurnId)
+    if (endedTurnId !== undefined) acknowledge(endedTurnId, true)
     if (!disposed && observedTurnId !== undefined) adapter.observeAvatarTurn(observedTurnId)
     if (disposed || target?.generation !== event.generation || !mediaHealthy) return
     setMediaStatus('ready')
@@ -205,11 +232,27 @@ export function createConversationConnection(options: ConversationOptions) {
     return operation
   }
 
+  let playbackReset: Promise<boolean> | undefined
+  function resetAvatarPlayback(): Promise<boolean> {
+    if (playbackReset) return playbackReset
+    if (disposed || !protocolConfirmed) return Promise.resolve(false)
+    // A fresh attachment reopens the default output while preserving the
+    // voice socket, tracker, and conversation-owned binding UI.
+    playbackReset = Promise.resolve().then(async () => {
+      await detachMedia()
+      if (disposed) return false
+      await attachMedia()
+      return !disposed && !!target && mediaHealthy
+    }).finally(() => { playbackReset = undefined })
+    return playbackReset
+  }
+
   async function handleTool(value: unknown) {
     if (!isFrontendToolCall(value) || value.session_id !== sessionId || !toolHandler) return
+    const epoch = acknowledgedEpoch
     let result
     try { result = await toolHandler(value) } catch { result = FRONTEND_TOOL_FAILURE }
-    if (result === undefined || disposed) return
+    if (result === undefined || disposed || epoch !== acknowledgedEpoch) return
     let encoded: string
     try {
       const frame = { type: 'tool.result', session_id: value.session_id, turn_id: value.turn_id,
@@ -260,16 +303,62 @@ export function createConversationConnection(options: ConversationOptions) {
     if (message.type === 'session.state') {
       if (!startSent || message.session_id !== sessionId || message.state !== 'connected'
           || message.protocol_version !== PROTOCOL_VERSION) { protocolError('invalid versioned session.state'); return }
+      const offeredService = 'service_snapshot' in message || 'state_epoch' in message
+      const negotiated = message.service_snapshot === 'v1' && typeof message.state_epoch === 'string'
+        && !!message.state_epoch && Number.isSafeInteger(message.generation) && message.generation >= 0
+      if (offeredService && !negotiated) { protocolError('malformed service snapshot acknowledgement'); return }
+      if (acknowledgedEpoch && (!negotiated || message.generation <= acknowledgedGeneration
+          || message.state_epoch === acknowledgedEpoch)) return
       protocolConfirmed = true
       input.synchronize()
+      if (negotiated) {
+        rejectPendingSubmissions(new Error('Text acceptance unknown: voice service execution changed.'))
+        acknowledgedEpoch = message.state_epoch
+        acknowledgedGeneration = message.generation
+      }
+      const previousNegotiation = adapter.serviceNegotiated()
       adapter.ingest(message)
-      for (const frame of outbound.splice(0)) ws.send(frame)
+      snapshots.publish(adapter.snapshot())
+      if (disposed) return
+      if (previousNegotiation !== negotiated) evt.emit('serviceNegotiated', negotiated)
+      if (disposed) return
+      const early = outbound.splice(0)
+      if (!negotiated) for (const frame of early) ws.send(frame)
       resolveReady()
       return
     }
     if (!protocolConfirmed) { protocolError('expected versioned session.state acknowledgement'); return }
+    if (message.session_id === sessionId && typeof message.request_id === 'string') {
+      const pending = pendingSubmissions.get(message.request_id)
+      if (pending && (message.type === 'error' || message.type === pending.reply)
+          && (message.type !== 'text.accepted' || typeof message.turn_id === 'string')) {
+        pendingSubmissions.delete(message.request_id)
+        if (commandFailed(message)) {
+          pending.reject(new Error(typeof message.message === 'string' ? message.message : 'Voice submission was refused.'))
+        } else pending.resolve()
+      }
+    }
     if (message.type === 'audio.output.start' && message.session_id === sessionId
-        && typeof message.turn_id === 'string' && message.turn_id && !reported.has(message.turn_id)) accepted.add(message.turn_id)
+        && typeof message.turn_id === 'string' && message.turn_id) {
+      const turnId = message.turn_id
+      if (adapter.serviceNegotiated() && !accepted.has(turnId) && outputGeneration.get(turnId) !== acknowledgedGeneration) {
+        outputGeneration.set(turnId, acknowledgedGeneration)
+        reported.delete(turnId)
+        tracker.readmitOutput(turnId)
+      }
+      if (!reported.has(turnId)) accepted.add(turnId)
+    }
+    if (message.type === 'playback.stop' && 'disposition' in message) {
+      if (adapter.serviceNegotiated() && message.disposition === 'retire'
+          && message.session_id === sessionId && typeof message.turn_id === 'string' && message.turn_id) {
+        const turnId = message.turn_id
+        reported.add(turnId)
+        accepted.delete(turnId)
+        tracker.endAcceptedTurn(turnId)
+        if (target) stopMedia({ generation: target.generation, turnId, reason: 'interrupt' })
+      }
+      return
+    }
     if (message.type === 'playback.stop' && (message.session_id === undefined || message.session_id === sessionId)) {
       const turnId = typeof message.turn_id === 'string' && message.turn_id ? message.turn_id : tracker.currentTurn()
       if (turnId !== undefined && (accepted.has(turnId) || tracker.currentTurn() === turnId)) {
@@ -283,7 +372,9 @@ export function createConversationConnection(options: ConversationOptions) {
     }
     if (message.type === 'tool.call') { void handleTool(message); return }
     input.ingest(message)
-    for (const adapted of adapter.ingest(message)) evt.emit('message', adapted)
+    const changes = adapter.ingest(message)
+    if (message.type === 'session.snapshot') snapshots.publish(adapter.snapshot())
+    if (!disposed) for (const adapted of changes) evt.emit('message', adapted)
   }
   ws.onclose = () => { if (!disposed) fail(new Error('voice client connection closed')) }
   ws.onerror = () => { if (!disposed) fail(new Error('voice client connection failed')) }
@@ -297,6 +388,7 @@ export function createConversationConnection(options: ConversationOptions) {
     target = undefined
     ws.onmessage = ws.onclose = ws.onerror = ws.onopen = null
     outbound.length = 0
+    rejectPendingSubmissions(new Error('Voice connection closed before text acceptance.'))
     retirement = (async () => {
       const results = await Promise.allSettled([
         Promise.resolve().then(unsubscribeMedia),
@@ -311,20 +403,38 @@ export function createConversationConnection(options: ConversationOptions) {
       if (failed?.status === 'rejected') throw failed.reason
     })()
     void retirement.catch(() => {})
+    snapshots.publish(undefined)
+    snapshots.unsubscribe()
     return retirement
   }
 
   return {
-    ws, voice: adapter, ready, failure, attachMedia, detachMedia, close,
+    ws, voice: adapter, ready, failure, attachMedia, detachMedia, close, resetAvatarPlayback,
+    onSnapshot: snapshots.subscribe,
     get sessionId() { return canonical ?? '' },
     get connected() { return protocolConfirmed && !disposed },
+    get transportOpen() { return protocolConfirmed && !disposed && ws.readyState === 1 },
     get mediaStatus() { return mediaStatus },
     async send(message: DHInputMessage) {
       if (disposed) throw new Error('Trying to send message after connection is closed')
       await sendVoiceClientMessage({ send: data => {
         if (typeof data !== 'string') throw new TypeError('conversation controls must be text')
         sendFrame(data)
-      } }, adapter, message)
+      } }, adapter, message, frame => {
+        const tracked = frame.type === 'command' || (frame.type === 'text.input' && adapter.serviceNegotiated())
+        if (protocolConfirmed && ws.readyState !== 1) throw new Error('Voice transport is closed.')
+        if (!tracked) {
+          sendFrame(JSON.stringify(frame))
+          return
+        }
+        if (!protocolConfirmed) throw new Error('Voice transport is not ready.')
+        const reply = frame.type === 'command' ? 'command.result' : 'text.accepted'
+        return new Promise<void>((resolve, reject) => {
+          pendingSubmissions.set(frame.request_id, { reply, resolve, reject })
+          try { ws.send(JSON.stringify(frame)) }
+          catch (error) { pendingSubmissions.delete(frame.request_id); reject(error) }
+        })
+      })
     },
     on: ((event: keyof ConversationEvents, handler: (value: any) => void) => {
       if (event === 'mediaStatus') {

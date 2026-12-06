@@ -11,4 +11,4 @@ mkdir -p -- "$1"
 "$1/test-playback-clock"
 "$1/test-local-media"
 python3 "$here/test/interop.py" "$1/test-local-media" \
-  "$here/../src/voice/fixtures/local-media-v1.json"
+  "$here/../src/voice/fixtures/local-media-v2.json"

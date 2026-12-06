@@ -1,5 +1,5 @@
-/** Local SOCK_SEQPACKET wire v1. Portable bytes only: no native/Electron imports.
- * Normative contract: DH2D docs/local-media-protocol-v1.md.
+/** Local SOCK_SEQPACKET wire v2. Portable bytes only: no native/Electron imports.
+ * Normative contract: DH2D docs/local-media-protocol-v2.md.
  */
 export class LocalMediaProtocolError extends Error {}
 export type AttachmentKey = { readonly sessionId: string, readonly generation: string, readonly attachment: string }
@@ -28,7 +28,7 @@ export type LocalMediaRecord = { target: AttachmentKey } & (
   | { kind: 'retired', request: bigint, throughSequence: bigint }
 )
 export const ABGR8888 = 0x34324241
-const VERSION = 1
+const VERSION = 2
 const HEADER_BYTES = 16
 const MAGIC = [0x44, 0x32, 0x4c, 0x4d]
 type Encoding = 'u8' | 'u16' | 'u32' | 'u64' | 'bool' | 'string' | 'optional' | 'blob'

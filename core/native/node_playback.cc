@@ -48,7 +48,7 @@ Record wire(napi_env env,napi_value value,napi_ref predicate=nullptr){
 }
 struct NodePlayback : std::enable_shared_from_this<NodePlayback> {
   napi_env env;napi_ref callback=nullptr,resource=nullptr,buffer_predicate=nullptr;napi_async_context context=nullptr;napi_async_cleanup_hook_handle hook=nullptr;
-  Target target;Layout layout;std::shared_ptr<AsyncPlayback> playback;
+  Target target;Layout layout;uint64_t second_allocation=0;std::shared_ptr<AsyncPlayback> playback;
   std::shared_ptr<NodePlayback> keepalive;
   std::list<napi_deferred> closes,stops;
   bool cleanup=false,closed=false,closing=false,reporting=false;
@@ -133,7 +133,7 @@ napi_value submit(napi_env env,napi_callback_info info){return guarded(env,[&]{
   if(self->closing || self->closed)throw ProtocolError("playback closed");
   auto record=wire(env,args[0],self->buffer_predicate),state=wire(env,args[1],self->buffer_predicate);auto* frame=std::get_if<Frame>(&record.payload);auto* effective=std::get_if<OutputState>(&state.payload);
   if(!frame || !effective || !(record.target==self->target) || !(state.target==self->target)
-     || frame->allocation!=self->layout.allocation || effective->effective_frame!=frame->sequence)throw ProtocolError("unmatched eligible PCM/state");
+     || (frame->allocation!=self->layout.allocation && frame->allocation!=self->second_allocation) || effective->effective_frame!=frame->sequence)throw ProtocolError("unmatched eligible PCM/state");
   self->playback->submit(ResolvedFrame{self->target,std::move(*frame),EffectiveState{effective->turn,effective->audio_active},PhaseDecision{}});
   return undefined(env);
 });}
@@ -160,9 +160,17 @@ napi_value close(napi_env env,napi_callback_info info){return guarded(env,[&]{si
 });}
 napi_value create(napi_env env,napi_callback_info info){return guarded(env,[&]{
   size_t count=2;napi_value args[2];checked(napi_get_cb_info(env,info,&count,args,nullptr,nullptr));if(count!=2)throw ProtocolError("layout Buffer and callback required");
-  auto record=wire(env,args[0]);auto* layout=std::get_if<Layout>(&record.payload);if(!layout)throw ProtocolError("LAYOUT required");validate_layout(*layout);
+  bool array=false;uint32_t length=0;checked(napi_is_array(env,args[0],&array));
+  if(!array)throw ProtocolError("two layout Buffers required");
+  checked(napi_get_array_length(env,args[0],&length));if(length!=2)throw ProtocolError("two layout Buffers required");
+  napi_value first,second;checked(napi_get_element(env,args[0],0,&first));checked(napi_get_element(env,args[0],1,&second));
+  auto record=wire(env,first),other=wire(env,second);
+  auto* layout=std::get_if<Layout>(&record.payload);auto* next=std::get_if<Layout>(&other.payload);
+  if(!layout || !next || !(record.target==other.target))throw ProtocolError("matching LAYOUT pair required");
+  validate_layout_pair(*layout,*next);
   napi_valuetype type;checked(napi_typeof(env,args[1],&type));if(type!=napi_function)throw ProtocolError("callback required");
   auto self=std::make_shared<NodePlayback>(env,std::move(record.target),*layout);
+  self->second_allocation=next->allocation;
   napi_value object;checked(napi_create_object(env,&object));auto holder=std::make_unique<Holder>(self);
   checked(napi_wrap(env,object,holder.get(),finalized,nullptr,nullptr));holder.release();
   napi_property_descriptor methods[]={
