@@ -11,6 +11,9 @@ import { VoiceProtocolError, voiceClientWebSocketUrl, sendVoiceClientMessage,
   isFrontendToolCall, isSerializedFrontendToolResult, sanitizeFrontendToolResult, FRONTEND_TOOL_FAILURE } from './conversationProtocol'
 import type { AvatarAttachment, AvatarMediaEvent, AvatarMediaHost, AvatarStatus } from './avatarMediaHost'
 
+/** Deadline for the voice client to acknowledge a negotiated `text.input`. */
+export const TEXT_INPUT_ACK_TIMEOUT_MS = 10_000
+
 export type ConversationEvents = {
   message: DHOutputMessage,
   /** Notification only; paired avatar audio belongs exclusively to mediaHost. */
@@ -57,10 +60,21 @@ export function createConversationConnection(options: ConversationOptions) {
   let acknowledgedGeneration = -1
   const outputGeneration = new Map<string, number>()
   const pendingSubmissions = new Map<string, {
-    reply: 'text.accepted' | 'command.result', resolve: () => void, reject: (error: Error) => void,
+    reply: 'text.accepted' | 'command.result',
+    resolve: () => void,
+    reject: (error: Error) => void,
+    timer?: ReturnType<typeof setTimeout>,
   }>()
+  const clearPendingSubmission = (requestId: string) => {
+    const pending = pendingSubmissions.get(requestId)
+    if (pending?.timer !== undefined) clearTimeout(pending.timer)
+    pendingSubmissions.delete(requestId)
+  }
   const rejectPendingSubmissions = (error: Error) => {
-    for (const pending of pendingSubmissions.values()) pending.reject(error)
+    for (const pending of pendingSubmissions.values()) {
+      if (pending.timer !== undefined) clearTimeout(pending.timer)
+      pending.reject(error)
+    }
     pendingSubmissions.clear()
   }
   const evt = events<ConversationEvents>()
@@ -332,7 +346,7 @@ export function createConversationConnection(options: ConversationOptions) {
       const pending = pendingSubmissions.get(message.request_id)
       if (pending && (message.type === 'error' || message.type === pending.reply)
           && (message.type !== 'text.accepted' || typeof message.turn_id === 'string')) {
-        pendingSubmissions.delete(message.request_id)
+        clearPendingSubmission(message.request_id)
         if (commandFailed(message)) {
           pending.reject(new Error(typeof message.message === 'string' ? message.message : 'Voice submission was refused.'))
         } else pending.resolve()
@@ -428,11 +442,22 @@ export function createConversationConnection(options: ConversationOptions) {
           return
         }
         if (!protocolConfirmed) throw new Error('Voice transport is not ready.')
+        const isNegotiatedTextInput = frame.type === 'text.input' && adapter.serviceNegotiated()
         const reply = frame.type === 'command' ? 'command.result' : 'text.accepted'
         return new Promise<void>((resolve, reject) => {
-          pendingSubmissions.set(frame.request_id, { reply, resolve, reject })
+          pendingSubmissions.set(frame.request_id, { reply, resolve, reject, timer: undefined })
+          const entry = pendingSubmissions.get(frame.request_id)!
+          if (isNegotiatedTextInput) {
+            entry.timer = setTimeout(() => {
+              if (pendingSubmissions.get(frame.request_id) !== entry) return
+              clearPendingSubmission(frame.request_id)
+              const timeoutError = new Error('Text input acknowledgement timed out.')
+              entry.reject(timeoutError)
+              fail(new Error('Voice text acknowledgement timed out.'))
+            }, TEXT_INPUT_ACK_TIMEOUT_MS)
+          }
           try { ws.send(JSON.stringify(frame)) }
-          catch (error) { pendingSubmissions.delete(frame.request_id); reject(error) }
+          catch (error) { clearPendingSubmission(frame.request_id); reject(error) }
         })
       })
     },

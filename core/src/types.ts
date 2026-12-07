@@ -103,9 +103,41 @@ export type DHInputMessage =
   | { type: 'ping', timestamp: string }
 
 
-export const DHOutputMessageType = ["audio_text", "bot_output", "message_record", "status_change", "pong", "asr_session", "asr_process", "session_ended", "start_tool_call", "finish_tool_call", "error", "rtt", "command", "command.result", "history.reset"] as const
+export const DHOutputMessageType = ["audio_text", "bot_output", "message_record", "status_change", "pong", "asr_session", "asr_process", "session_ended", "start_tool_call", "finish_tool_call", "error", "rtt", "command", "command.result", "history.reset", "tool.update"] as const
 type ToolCall = {type: 'function' | 'official', function: {name: string, arguments?: Record<string, any>}} | {
   type: 'unknown'
+}
+
+export type ToolUpdateProducer = 'client' | 'server'
+export type ToolUpdateState = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+export type ToolUpdateTimingScope = 'server_execution' | 'pi_execution' | 'frontend_round_trip'
+export type ToolUpdateTiming = {
+  scope: ToolUpdateTimingScope,
+  elapsed_ms: number,
+}
+export type ToolUpdateError = {
+  code?: string,
+  kind?: string,
+  message: string,
+  phase?: string,
+  [key: string]: any,
+}
+export type ToolUpdateOutputMessage = {
+  type: 'tool.update',
+  session_id: string,
+  client_connection_id: string,
+  turn_id: string,
+  call_id: string,
+  producer: ToolUpdateProducer,
+  name: string,
+  state: ToolUpdateState,
+  generation?: number,
+  server_generation?: number,
+  call_instance_id?: string,
+  arguments?: Record<string, any>,
+  result?: any,
+  error?: ToolUpdateError,
+  timing?: ToolUpdateTiming,
 }
 
 /**
@@ -219,6 +251,8 @@ export type DHOutputMessage =
     request_id?: string
     [key: string]: any
   }
+  /** Validated tool-call lifecycle updates forwarded from the voice client. */
+  | ToolUpdateOutputMessage
 
 
 export type EventSource<T> = {

@@ -1,4 +1,5 @@
 export * from './types'
+export type { ToolUpdateProducer, ToolUpdateState, ToolUpdateTimingScope, ToolUpdateTiming, ToolUpdateError, ToolUpdateOutputMessage } from './types'
 export * from './dh2d/types'
 export * from './hooks'
 export * from './dh2d/sessions'

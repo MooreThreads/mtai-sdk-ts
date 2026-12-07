@@ -1,4 +1,4 @@
-import { DHOutputMessage } from "../types"
+import { DHOutputMessage, type ToolUpdateError, type ToolUpdateTiming } from "../types"
 import { createSessionSnapshotProjection } from './sessionSnapshot'
 
 /**
@@ -143,6 +143,85 @@ export function createVoiceMessageAdapter(options: VoiceMessageAdapterOptions) {
   /** Normalized user text: a non-blank string, or undefined. */
   function messageText(text: unknown): string | undefined {
     return typeof text === 'string' && text.trim() ? text : undefined
+  }
+
+  /**
+   * Validates and sanitizes a `tool.update` frame against the client
+   * protocol's `_validate_tool_update` rules, returning only the defined
+   * protocol fields, or null when the frame must be dropped.
+   */
+  function validateToolUpdate(event: VoiceClientEvent): DHOutputMessage | null {
+    if (event.session_id !== sessionId) return null
+    const nonEmpty = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
+    if (!nonEmpty(event.client_connection_id) || !nonEmpty(event.turn_id)
+        || !nonEmpty(event.call_id) || !nonEmpty(event.name)) return null
+    if (event.producer !== 'client' && event.producer !== 'server') return null
+    const state = event.state
+    if (state !== 'pending' && state !== 'running' && state !== 'succeeded'
+        && state !== 'failed' && state !== 'cancelled') return null
+    const safeGeneration = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
+    if (event.producer === 'client') {
+      if (!safeGeneration(event.generation) || 'server_generation' in event || 'call_instance_id' in event) return null
+    } else if (!safeGeneration(event.server_generation) || !nonEmpty(event.call_instance_id)
+        || (event.generation !== undefined && !safeGeneration(event.generation))) return null
+    if (event.arguments !== undefined && (event.arguments === null || typeof event.arguments !== 'object'
+        || Array.isArray(event.arguments))) return null
+    let error: ToolUpdateError | undefined
+    let rawErrorCode: string | undefined
+    let rawErrorPhase: string | undefined
+    if (event.error !== undefined) {
+      if (event.error === null || typeof event.error !== 'object' || Array.isArray(event.error)) return null
+      rawErrorCode = typeof event.error.code === 'string' ? event.error.code : undefined
+      rawErrorPhase = typeof event.error.phase === 'string' ? event.error.phase : undefined
+      const code = typeof event.error.code === 'string' ? event.error.code.trim() : ''
+      const kind = typeof event.error.kind === 'string' ? event.error.kind.trim() : ''
+      if ((!code && !kind) || typeof event.error.message !== 'string') return null
+      error = { message: event.error.message }
+      if (code) error.code = code
+      if (kind) error.kind = kind
+      if (rawErrorPhase !== undefined) error.phase = rawErrorPhase
+    }
+    let timing: ToolUpdateTiming | undefined
+    if (event.timing !== undefined) {
+      if (event.timing === null || typeof event.timing !== 'object' || Array.isArray(event.timing)) return null
+      const elapsed = event.timing.elapsed_ms
+      const elapsedValid = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0
+      if (state !== 'succeeded' && state !== 'failed' && state !== 'cancelled') return null
+      if (rawErrorPhase === 'not_started') return null
+      const timingKeys = Object.keys(event.timing)
+      const scope = event.timing.scope
+      const scopes = event.producer === 'server' ? ['server_execution'] : ['pi_execution', 'frontend_round_trip']
+      if (timingKeys.length !== 2 || !timingKeys.includes('scope') || !timingKeys.includes('elapsed_ms')
+          || !scopes.includes(scope) || !elapsedValid) return null
+      timing = { scope, elapsed_ms: elapsed }
+    }
+    if (state === 'pending' || state === 'running') {
+      if (event.arguments === undefined || 'result' in event || 'error' in event) return null
+    } else if (state === 'succeeded') {
+      if (!('result' in event) || 'error' in event) return null
+    } else if (state === 'failed') {
+      if (!('result' in event) && !('error' in event)) return null
+    } else if ('result' in event || rawErrorCode !== 'cancelled'
+        || (rawErrorPhase !== 'not_started' && rawErrorPhase !== 'interrupted')) return null
+    // A turn that already saw `turn.end` never accepts a stale non-terminal
+    // lifecycle update; terminal completion around turn.end is still allowed.
+    if ((state === 'pending' || state === 'running') && finalizedTurns.has(turnKey(event.turn_id))) return null
+    const out: Record<string, any> = {
+      type: 'tool.update', session_id: event.session_id,
+      client_connection_id: event.client_connection_id, turn_id: event.turn_id,
+      call_id: event.call_id, producer: event.producer, name: event.name, state: event.state,
+    }
+    if (event.producer === 'client') out.generation = event.generation
+    else {
+      out.server_generation = event.server_generation
+      out.call_instance_id = event.call_instance_id
+      if (event.generation !== undefined) out.generation = event.generation
+    }
+    if (event.arguments !== undefined) out.arguments = event.arguments
+    if ('result' in event) out.result = event.result
+    if (error !== undefined) out.error = error
+    if (timing !== undefined) out.timing = timing
+    return out as DHOutputMessage
   }
 
   /**
@@ -318,6 +397,10 @@ export function createVoiceMessageAdapter(options: VoiceMessageAdapterOptions) {
           captureTurnId = undefined
         }
         return []
+      }
+      case 'tool.update': {
+        const out = validateToolUpdate(event)
+        return out ? [out] : []
       }
       default:
         // session.state, text.accepted, dh_2d_session_ready, playback.stop,

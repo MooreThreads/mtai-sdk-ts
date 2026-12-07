@@ -1238,3 +1238,185 @@ describe('other client events', () => {
     }))).toEqual([])
   })
 })
+
+describe('tool.update', () => {
+  const toolUpdate = (overrides: Record<string, any> = {}) => event({
+    type: 'tool.update',
+    session_id: sessionId,
+    client_connection_id: 'conn-1',
+    turn_id: 'T1',
+    call_id: 'call-1',
+    producer: 'client',
+    name: 'search',
+    state: 'pending',
+    generation: 0,
+    arguments: { q: 'x' },
+    ...overrides,
+  })
+
+  test('passes a valid client pending update through with only defined fields', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ junk: 'dropped' }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'client', name: 'search',
+      state: 'pending', generation: 0, arguments: { q: 'x' },
+    }])
+  })
+
+  test('passes a valid client succeeded update with result and client timing', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ state: 'succeeded', result: { ok: true },
+      timing: { scope: 'pi_execution', elapsed_ms: 1.5 } }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'client', name: 'search',
+      state: 'succeeded', generation: 0, arguments: { q: 'x' }, result: { ok: true },
+      timing: { scope: 'pi_execution', elapsed_ms: 1.5 },
+    }])
+  })
+
+  test('passes a valid server succeeded update with server timing and optional generation', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(event({
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'server', name: 'search',
+      state: 'succeeded', server_generation: 2, call_instance_id: 'inst-1', generation: 3,
+      result: { ok: true }, timing: { scope: 'server_execution', elapsed_ms: 0 },
+    }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'server', name: 'search',
+      state: 'succeeded', server_generation: 2, call_instance_id: 'inst-1', generation: 3,
+      result: { ok: true }, timing: { scope: 'server_execution', elapsed_ms: 0 },
+    }])
+  })
+
+  test('drops updates for another voice session', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ session_id: 'other-session' }))).toEqual([])
+  })
+
+  test.each([
+    ['missing client_connection_id', { client_connection_id: undefined }],
+    ['empty client_connection_id', { client_connection_id: '  ' }],
+    ['missing turn_id', { turn_id: '' }],
+    ['missing call_id', { call_id: undefined }],
+    ['empty name', { name: ' \n' }],
+  ])('drops an update with a non-empty required string missing: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test.each([
+    ['invalid producer', { producer: 'human' }],
+    ['invalid state', { state: 'done' }],
+  ])('drops an update with an invalid enumeration: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test.each([
+    ['missing generation', { generation: undefined }],
+    ['negative generation', { generation: -1 }],
+    ['float generation', { generation: 1.5 }],
+    ['unsafe generation', { generation: Number.MAX_SAFE_INTEGER + 1 }],
+    ['client forbids server_generation', { server_generation: 0 }],
+    ['client forbids call_instance_id', { call_instance_id: 'inst-1' }],
+  ])('drops a client update with invalid ownership: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test.each([
+    ['missing server_generation', { producer: 'server', call_instance_id: 'inst-1', server_generation: undefined }],
+    ['float server_generation', { producer: 'server', call_instance_id: 'inst-1', server_generation: 1.5 }],
+    ['empty call_instance_id', { producer: 'server', server_generation: 0, call_instance_id: '' }],
+    ['negative optional generation', { producer: 'server', server_generation: 0, call_instance_id: 'inst-1', generation: -1 }],
+  ])('drops a server update with invalid ownership: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test.each([
+    ['array arguments', { arguments: ['x'] }],
+    ['null arguments', { arguments: null }],
+    ['string arguments', { arguments: 'x' }],
+  ])('drops an update with non-object arguments: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test('passes an error with kind only and sanitizes it to defined fields', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ state: 'failed', error: { kind: 'timeout', message: 'too slow', extra: 1 } }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'client', name: 'search',
+      state: 'failed', generation: 0, arguments: { q: 'x' },
+      error: { kind: 'timeout', message: 'too slow' },
+    }])
+  })
+
+  test.each([
+    ['neither code nor kind', { state: 'failed', error: { message: 'bad' } }],
+    ['non-string message', { state: 'failed', error: { code: 'failed', message: 7 } }],
+    ['non-object error', { state: 'failed', error: 'failed' }],
+  ])('drops an update with invalid error: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test.each([
+    ['timing on pending', { timing: { scope: 'pi_execution', elapsed_ms: 1 } }],
+    ['negative elapsed_ms', { state: 'succeeded', result: { ok: true }, timing: { scope: 'pi_execution', elapsed_ms: -1 } }],
+    ['infinite elapsed_ms', { state: 'succeeded', result: { ok: true }, timing: { scope: 'pi_execution', elapsed_ms: Infinity } }],
+    ['server scope on client', { state: 'succeeded', result: { ok: true }, timing: { scope: 'server_execution', elapsed_ms: 1 } }],
+    ['extra timing key', { state: 'succeeded', result: { ok: true }, timing: { scope: 'pi_execution', elapsed_ms: 1, extra: true } }],
+    ['missing elapsed_ms', { state: 'succeeded', result: { ok: true }, timing: { scope: 'pi_execution' } }],
+  ])('drops an update with invalid timing: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test('drops timing when the error phase is not_started', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ state: 'failed', error: { code: 'failed', message: 'x', phase: 'not_started' },
+      timing: { scope: 'pi_execution', elapsed_ms: 1 } }))).toEqual([])
+  })
+
+  test.each([
+    ['pending requires arguments', { arguments: undefined }],
+    ['pending forbids result', { result: { ok: true } }],
+    ['running forbids error', { state: 'running', error: { code: 'failed', message: 'x' } }],
+    ['succeeded requires result', { state: 'succeeded' }],
+    ['succeeded forbids error', { state: 'succeeded', result: { ok: true }, error: { code: 'failed', message: 'x' } }],
+    ['failed requires result or error', { state: 'failed' }],
+    ['cancelled forbids result', { state: 'cancelled', error: { code: 'cancelled', message: 'x', phase: 'interrupted' }, result: {} }],
+    ['cancelled requires cancelled code', { state: 'cancelled', error: { code: 'failed', message: 'x', phase: 'interrupted' } }],
+    ['cancelled requires allowed phase', { state: 'cancelled', error: { code: 'cancelled', message: 'x', phase: 'running' } }],
+  ])('drops an update violating state-specific field presence: %s', (_label, overrides) => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate(overrides))).toEqual([])
+  })
+
+  test('passes a failed update with error only, and a cancelled update with interrupted phase', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(toolUpdate({ state: 'failed', error: { code: 'failed', message: 'x' } }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'client', name: 'search',
+      state: 'failed', generation: 0, arguments: { q: 'x' },
+      error: { code: 'failed', message: 'x' },
+    }])
+    expect(adapter.ingest(toolUpdate({ state: 'cancelled', error: { code: 'cancelled', message: 'x', phase: 'interrupted' } }))).toEqual([{
+      type: 'tool.update', session_id: sessionId, client_connection_id: 'conn-1',
+      turn_id: 'T1', call_id: 'call-1', producer: 'client', name: 'search',
+      state: 'cancelled', generation: 0, arguments: { q: 'x' },
+      error: { code: 'cancelled', message: 'x', phase: 'interrupted' },
+    }])
+  })
+
+  test('drops a stale non-terminal update for a finalized turn but allows terminal updates', () => {
+    const adapter = createAdapter()
+    expect(adapter.ingest(event({ type: 'turn.end', session_id: sessionId, turn_id: 'T1' }))).toEqual([])
+    expect(adapter.ingest(toolUpdate({ state: 'pending' }))).toEqual([])
+    expect(adapter.ingest(toolUpdate({ state: 'running' }))).toEqual([])
+    expect(adapter.ingest(toolUpdate({ state: 'succeeded', result: { ok: true } }))).toHaveLength(1)
+  })
+})

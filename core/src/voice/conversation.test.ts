@@ -1,5 +1,5 @@
 /** @jest-environment jsdom */
-import { createConversationConnection } from './conversation'
+import { createConversationConnection, TEXT_INPUT_ACK_TIMEOUT_MS } from './conversation'
 import { PROTOCOL_VERSION } from './adapter'
 import { LocalMediaState } from './localMediaState'
 import { ABGR8888 } from './localMediaProtocol'
@@ -701,4 +701,149 @@ test('wire STATE and resolved FRAME are not playback; healthy applied A→B alon
   f.host.frame(t, 2, b.state.turnId ?? undefined, b.state.audioActive)
   expect(f.output('playback.ended').map(x => x.turn_id)).toEqual(['A0'])
   await f.connection.close()
+})
+
+const ACK_NEGOTIATION = { service_snapshot: 'v1', state_epoch: 'first', generation: 1 }
+const ACK_READY_SNAPSHOT = {
+  type: 'session.snapshot',
+  session_id: 'voice',
+  state_epoch: 'first',
+  revision: 0,
+  state: {
+    conversation: { state: 'ended', phase: 'idle' },
+    audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+    service: { status: 'ready' },
+  },
+}
+
+test('a negotiated text.input without acknowledgement times out, rejects, and closes the stale socket', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const submission = f.connection.send({ type: 'input', text: 'unacknowledged input' })
+    expect(f.output('text.input')).toHaveLength(1)
+    const submissionRejected = expect(submission).rejects.toThrow('Text input acknowledgement timed out.')
+    const failure = expect(f.connection.failure).rejects.toThrow('Voice text acknowledgement timed out.')
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS)
+    await submissionRejected
+    await failure
+    expect(f.ws.close).toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(false)
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('a /clear command frame is tracked but never armed with the text acknowledgement timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const submission = f.connection.send({ type: 'input', text: '/clear' })
+    const command = f.output('command')[0]
+    expect(command.arguments.command).toBe('clear')
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(true)
+    f.ws.message({ type: 'command.result', session_id: 'voice', request_id: command.request_id, ok: true })
+    await submission
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('an unnegotiated legacy text.input resolves immediately and is never armed with a timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected()
+    await f.connection.send({ type: 'input', text: 'legacy input' })
+    expect(f.output('text.input')).toHaveLength(1)
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(true)
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('a text.accepted acknowledgement before the deadline clears the pending timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const submission = f.connection.send({ type: 'input', text: 'acknowledged input' })
+    const request = f.output('text.input')[0]
+    f.ws.message({ type: 'text.accepted', session_id: 'voice', request_id: request.request_id, turn_id: 'A1' })
+    await submission
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(true)
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('a synchronous ws.send throw rejects the submission and clears its timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const originalSend = f.ws.send.bind(f.ws)
+    f.ws.send = jest.fn(() => { throw new Error('socket write failed') })
+    const submission = f.connection.send({ type: 'input', text: 'write-failing input' })
+    await expect(submission).rejects.toThrow('socket write failed')
+    f.ws.send = originalSend
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(true)
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('a session.state epoch change rejects pending text input and clears its timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const submission = f.connection.send({ type: 'input', text: 'superseded input' })
+    expect(f.output('text.input')).toHaveLength(1)
+    f.ws.message({ type: 'session.state', session_id: 'voice', state: 'connected',
+      protocol_version: PROTOCOL_VERSION, service_snapshot: 'v1', state_epoch: 'second', generation: 2 })
+    await expect(submission).rejects.toThrow('execution changed')
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    expect(f.connection.transportOpen).toBe(true)
+    await f.connection.close()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test('close rejects pending text input and clears its timer', async () => {
+  jest.useFakeTimers()
+  try {
+    const f = fixture()
+    await f.connected(ACK_NEGOTIATION)
+    f.ws.message(ACK_READY_SNAPSHOT)
+    const submission = f.connection.send({ type: 'input', text: 'input closed before ack' })
+    await f.connection.close()
+    await expect(submission).rejects.toThrow('connection closed')
+    await jest.advanceTimersByTimeAsync(TEXT_INPUT_ACK_TIMEOUT_MS * 2)
+    expect(f.connection.transportOpen).toBe(false)
+  } finally {
+    jest.useRealTimers()
+  }
 })

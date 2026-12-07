@@ -123,3 +123,28 @@ test('explicitly scheduled idle reconnect retains its interval and rejects callb
   const messages: unknown[] = []; f.session.on('message', value => messages.push(value)); stale({ data: JSON.stringify({ type: 'asr.final', text: 'stale' }) }); expect(messages).toEqual([])
   await f.session.close()
 })
+
+test('a text acknowledgement timeout reconnects the session instead of terminating it', async () => {
+  const f = fixture()
+  const ws = await f.connected()
+  ws.message({ type: 'session.state', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION,
+    state: 'connected', service_snapshot: 'v1', state_epoch: 'epoch-1', generation: 1 })
+  await flush()
+  ws.message({ type: 'session.snapshot', session_id: 'avatar-channel-session', state_epoch: 'epoch-1', revision: 0,
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+      service: { status: 'ready' },
+    } })
+  await flush()
+  const submission = f.session.send({ type: 'input', text: 'hello' })
+  expect(ws.sent.filter(message => message.type === 'text.input')).toHaveLength(1)
+  const submissionRejected = expect(submission).rejects.toThrow('Text input acknowledgement timed out.')
+  await jest.advanceTimersByTimeAsync(10_000)
+  await flush()
+  await submissionRejected
+  expect(f.session.status).toBe('reconnecting')
+  expect(Socket.instances).toHaveLength(2)
+  expect(ws.readyState).toBe(3)
+  await f.session.close()
+})
