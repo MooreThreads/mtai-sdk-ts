@@ -8,7 +8,7 @@ Bootstrap receives both allocation-specific layout/FD owners. One audio owner an
 
 TextureOutput admits two independent publications synchronously in global eligibility order. Successful transfer/main release/healthy submission advance an ordered frameApplied frontier; only applied publications with actual all-reference retirement emit reuse. Retained earlier references do not prevent a later allocation's ACK. Failure/close fences the whole owner and independently joins both imports/transfers/references; failed cleanup does not authorize ACK. Source partial create/export and either native close failure retain appropriate cleanup ownership.
 
-NVP snapshot-first/copy/color/placement, final completed-write glFinish, single native B receipt-only late reanchor and scoped stop semantics are preserved. App/client/server/standalone frontend/Pi backend interfaces and code are unchanged. The preceding dirty timing/redundant-work slices are preserved.
+NVP snapshot-first/copy/color/placement, final completed-write glFinish, one native 25 fps clock anchored to the first receipt and scoped stop semantics are preserved. App/client/server/standalone frontend/Pi backend interfaces and code are unchanged. The preceding dirty timing/redundant-work slices are preserved.
 
 ## Tests and migrations
 

@@ -32,7 +32,7 @@ void ordered() {
   rejects([&]{state.accept({target,Frame{3,7,19,99999,2,1,{}}},300);});
   auto third=state.accept({target,Frame{3,7,19,99999,2,1,{2,0}}},90000100);
   assert(third && third->state.turn=="B2" && !third->state.audio_active);
-  assert(third->phase.reanchored && third->phase.origin_ns==10000100);
+  assert(third->phase.deadline_ns==80000100 && third->phase.origin_ns==first->phase.origin_ns);
   state.accept({target,Eos{3,3}},0);assert(!state.attached());
   rejects([&]{state.accept({target,Eos{3,3}},0);});
   OutputResolver empty(target);empty.accept({target,p},0);empty.accept({target,q},0);empty.accept({target,Attached{7}},0);empty.accept({target,Eos{0,0}},0);

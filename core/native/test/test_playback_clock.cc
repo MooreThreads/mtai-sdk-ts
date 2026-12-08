@@ -19,18 +19,16 @@ int main() {
   assert(first.origin_ns == 17 && first.revision == 0 && !first.reanchored);
   const auto early = clock.receive(2, 20);
   assert(early.deadline_ns == 40000017 && early.origin_ns == 17 && !early.reanchored);
-  const auto late = clock.receive(3, 120000023);
-  assert(late.old_deadline_ns == 80000017 && late.deadline_ns == 120000023);
-  assert(late.origin_ns == 40000023 && late.initial_origin_ns == 17);
-  assert(late.revision == 1 && late.effective_sequence == 3 && late.reanchored);
-  const auto following = clock.receive(4, 130000000);
-  assert(following.deadline_ns == 160000023 && following.origin_ns == 40000023);
-  assert(following.revision == 1 && !following.reanchored);  // no C-style recovery
-  const auto exact = clock.receive(5, 200000023);
-  assert(exact.deadline_ns == 200000023 && !exact.reanchored);
-  const auto one_ns_late = clock.receive(6, 240000024);
-  assert(one_ns_late.origin_ns == 40000024 && one_ns_late.revision == 2);
-  assert(one_ns_late.effective_sequence == 6 && one_ns_late.reanchored);
+  const auto exact = clock.receive(3, 80000017);
+  assert(exact.deadline_ns == 80000017);
+  // Recorded wake pattern: two overdue pictures, then one ready before 200 ms.
+  const auto late = clock.receive(4, 170000017);
+  assert(late.deadline_ns == 120000017);
+  const auto still_late = clock.receive(5, 177000017);
+  assert(still_late.deadline_ns == 160000017);
+  const auto caught_up = clock.receive(6, 198000017);
+  assert(caught_up.deadline_ns == 200000017);
+  assert(caught_up.origin_ns == first.origin_ns && caught_up.revision == first.revision);
 
   PlaybackClock contiguous;
   rejects<std::invalid_argument>([&] { contiguous.receive(0, 1); });
@@ -46,7 +44,15 @@ int main() {
   PlaybackClock zero;
   assert(zero.receive(1, 0).deadline_ns == 0);
   assert(zero.receive(2, 40000000).initial_origin_ns == 0);
+  PlaybackClock cross_signed_boundary;
+  const uint64_t signed_max = std::numeric_limits<int64_t>::max();
+  cross_signed_boundary.receive(1, signed_max);
+  assert(cross_signed_boundary.receive(2, signed_max).deadline_ns == signed_max + PlaybackClock::period_ns);
+
   PlaybackClock overflow;
-  overflow.receive(1, std::numeric_limits<uint64_t>::max() - 1);
-  rejects<std::overflow_error>([&] { overflow.receive(2, std::numeric_limits<uint64_t>::max()); });
+  const uint64_t max = std::numeric_limits<uint64_t>::max();
+  overflow.receive(1, max - PlaybackClock::period_ns);
+  assert(overflow.receive(2, max).deadline_ns == max);
+  rejects<std::overflow_error>([&] { overflow.receive(3, max); });
+  rejects<std::overflow_error>([&] { overflow.receive(3, max); });
 }

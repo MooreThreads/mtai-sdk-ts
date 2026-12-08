@@ -27,13 +27,7 @@ void cycle(bool reentrant,bool callback_failure,bool early_eof) {
     ++eligible;assert(monotonic()>=frame.phase.deadline_ns);assert(frame.state.turn=="A1");
     assert(frame.frame.pcm==std::vector<uint8_t>({1,2}));
     if(eligible==1)first_due=frame.phase.deadline_ns;
-    else {
-      assert(frame.phase.old_deadline_ns==first_due+40000000);
-      if(frame.phase.reanchored) {
-        assert(frame.phase.deadline_ns>frame.phase.old_deadline_ns);
-        assert(frame.phase.origin_ns==frame.phase.deadline_ns-40000000);
-      } else assert(frame.phase.deadline_ns==frame.phase.old_deadline_ns);
-    }
+    else assert(frame.phase.deadline_ns==first_due+40000000);
     if(callback_failure)throw std::runtime_error("consumer failed");
     if(reentrant)connection->close();
   };
@@ -67,6 +61,59 @@ void cycle(bool reentrant,bool callback_failure,bool early_eof) {
     } else {uv_run(&loop,UV_RUN_DEFAULT);assert(closed==1 && eos==0 && eligible==1);assert(failed==(callback_failure?1:0));}
   }
   connection->close();connection.reset();assert(uv_loop_close(&loop)==0);
+}
+void catch_up_after_late_frames() {
+  controlled_clock=true;
+  const uint64_t origin=controlled_ns=1000000000;
+  uv_loop_t loop;
+  assert(uv_loop_init(&loop)==0);
+  int pair[2];
+  assert(socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair)==0);
+  Seqpacket producer{Descriptor(pair[0])};
+  Descriptor fd(memfd_create("fixed-clock",MFD_CLOEXEC));
+  assert(ftruncate(fd.get(),64)==0);
+  std::shared_ptr<LocalConnection> connection;
+  uint64_t delivered=0;
+  ConnectionEvents events;
+  events.layout=[](Layout,Descriptor){};
+  events.eligible=[&](ResolvedFrame frame){
+    const auto sequence=++delivered;
+    assert(frame.frame.sequence==sequence && frame.frame.sample_start==sequence-1);
+    assert(frame.frame.pcm==std::vector<uint8_t>({uint8_t(sequence),0}));
+    assert(frame.state.turn=="wake" && frame.state.audio_active);
+    assert(frame.phase.origin_ns==origin && frame.phase.revision==0);
+    assert(frame.phase.deadline_ns==origin+(sequence-1)*PlaybackClock::period_ns);
+    assert(controlled_ns>=frame.phase.deadline_ns);
+  };
+  events.eos=[&]{assert(delivered==4); connection->close();};
+  events.failure=[](std::string){assert(false);};
+  connection=LocalConnection::open(&loop,Descriptor(pair[1]),target,std::move(events));
+  assert(producer.receive().value);
+  assert(producer.send({target,layout(7)},fd.get()));
+  assert(producer.send({target,layout(8)},fd.get()));
+  uv_run(&loop,UV_RUN_NOWAIT);
+  connection->accept_layout(7);
+  connection->accept_layout(8);
+  assert(producer.receive().value);
+  assert(producer.receive().value);
+  assert(producer.send({target,Attached{7}}));
+  assert(producer.send({target,OutputState{1,true,std::string("wake"),true}}));
+  auto send_frame=[&](uint64_t sequence,uint64_t allocation,uint64_t elapsed_ms){
+    controlled_ns=origin+elapsed_ms*1000000;
+    assert(producer.send({target,Frame{sequence,allocation,sequence,0,sequence-1,1,{uint8_t(sequence),0}}}));
+    uv_run(&loop,UV_RUN_NOWAIT);
+  };
+  send_frame(1,7,0);   assert(delivered==1);
+  send_frame(2,8,90);  assert(delivered==2);  // due at 40 ms
+  send_frame(3,7,97);  assert(delivered==3);  // due at 80 ms
+  send_frame(4,8,119); assert(delivered==3);  // still early
+  controlled_ns=origin+120000000;
+  assert(producer.send({target,Eos{4,4}}));
+  uv_run(&loop,UV_RUN_DEFAULT);
+  assert(delivered==4);
+  connection.reset();
+  assert(uv_loop_close(&loop)==0);
+  controlled_clock=false;
 }
 void write_readiness() {
   uv_loop_t loop;assert(uv_loop_init(&loop)==0);int pair[2];assert(socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair)==0);
@@ -129,4 +176,4 @@ void eos_with_backpressured_controls() {
   uv_run(&loop,UV_RUN_DEFAULT);assert(eligible==2 && eos==1 && failed==0 && closed==1);
   connection.reset();assert(uv_loop_close(&loop)==0);controlled_clock=false;
 }
-int main(){cycle(false,false,false);cycle(true,false,false);cycle(false,true,false);cycle(false,false,true);write_readiness();failure_while_waiting();eos_with_backpressured_controls();std::cout<<"libuv ownership/eligibility/acceptance/EOF/reentrant close/write readiness/terminal controls passed\n";}
+int main(){catch_up_after_late_frames();cycle(false,false,false);cycle(true,false,false);cycle(false,true,false);cycle(false,false,true);write_readiness();failure_while_waiting();eos_with_backpressured_controls();std::cout<<"libuv ownership/eligibility/acceptance/EOF/reentrant close/write readiness/terminal controls passed\n";}
