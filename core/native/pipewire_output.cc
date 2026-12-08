@@ -120,6 +120,7 @@ void PipewireOutput::removed(void* data,pw_buffer* buffer) noexcept {
 }
 void PipewireOutput::processing(void* data) noexcept {static_cast<PipewireOutput*>(data)->process();}
 void PipewireOutput::process() noexcept {
+  if (!custody_->readable_on_processing_loop()) return;
   auto* buffer=pw_stream_dequeue_buffer(stream_);if(!buffer)return;
   auto* info=static_cast<BufferInfo*>(buffer->user_data);
   const size_t output_stride=size_t(output_channels_)*2;
@@ -140,6 +141,7 @@ void PipewireOutput::process() noexcept {
       bytes=custody_->process(static_cast<uint8_t*>(plane.data),plane.maxsize,buffer->requested);
     }
     plane.chunk->offset=0;plane.chunk->stride=uint32_t(output_stride);plane.chunk->size=uint32_t(bytes);
+    plane.chunk->flags=SPA_CHUNK_FLAG_NONE;
   }
   else {
     // Rejected storage must not carry a stale payload description downstream.

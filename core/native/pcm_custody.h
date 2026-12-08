@@ -31,6 +31,8 @@ class PcmCustody {
   PcmCustody(const PcmCustody&)=delete;
   PcmCustody& operator=(const PcmCustody&)=delete;
   void submit(ResolvedFrame frame);
+  // Only the processing loop may inspect the active chain before taking a buffer.
+  bool readable_on_processing_loop() const noexcept { return !suspended_ && active_.head; }
   // Actual writable capacity and requested frames come from pw_buffer. Zero
   // requested means no suggestion. Returns bytes copied, never pads invented PCM.
   size_t process(uint8_t* destination,size_t capacity,uint64_t requested_frames) noexcept;

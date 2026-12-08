@@ -49,6 +49,7 @@ struct pw_stream {
   pw_thread_loop* owner;const pw_stream_events* events;void* data;
   uint8_t bytes[16]{};spa_chunk chunk{};spa_data plane{};spa_buffer spa{};pw_buffer buffer{};
   bool dequeuable=false,buffer_added=false;
+  unsigned submissions=0;
 };
 namespace {
 std::mutex setup_mutex;std::condition_variable setup_changed;
@@ -85,8 +86,15 @@ void pump(pw_stream* stream) {
   if(stream->owner->event_pending.exchange(false))stream->owner->event(stream->owner->event_data,1);
 }
 size_t process(pw_stream* stream,uint64_t requested) {
-  {std::lock_guard<std::mutex> lock(rt_mutex);stream->buffer.requested=requested;stream->dequeuable=true;in_process=true;stream->events->process(stream->data);in_process=false;}
-  pump(stream);return stream->chunk.size;
+  size_t bytes=0;
+  {
+    std::lock_guard<std::mutex> lock(rt_mutex);
+    auto before=stream->submissions;
+    stream->buffer.requested=requested;stream->dequeuable=true;
+    in_process=true;stream->events->process(stream->data);in_process=false;
+    if(stream->submissions!=before)bytes=stream->chunk.size;
+  }
+  pump(stream);return bytes;
 }
 void reset() {std::lock_guard<std::mutex> lock(setup_mutex);current=nullptr;connected=false;hold_buffer=false;bad_format=false;bad_position=false;hold_pause=false;hold_drain=false;barrier_count=flushes=drains=destroys=stops=0;notifications=0;pause_requested=false;drain_requested=false;fail_disconnect=false;invalid_media=0;unusable_buffer=false;queued_chunk_size=queued_chunk_offset=0;disconnect_attempts=0;disconnect_first_only=false;}
 Target target{"session","generation","attachment"};
@@ -150,7 +158,7 @@ int pw_stream_connect(pw_stream* stream,pw_direction direction,uint32_t id,pw_st
 }
 pw_loop* pw_stream_get_data_loop(pw_stream* stream){assert(pw_lock_depth);return &stream->owner->loop;}
 pw_buffer* pw_stream_dequeue_buffer(pw_stream* stream){if(!stream->dequeuable)return nullptr;stream->dequeuable=false;return &stream->buffer;}
-int pw_stream_queue_buffer(pw_stream* stream,pw_buffer*){queued_chunk_size=stream->chunk.size;queued_chunk_offset=stream->chunk.offset;return 0;}
+int pw_stream_queue_buffer(pw_stream* stream,pw_buffer*){++stream->submissions;queued_chunk_size=stream->chunk.size;queued_chunk_offset=stream->chunk.offset;return 0;}
 int pw_stream_set_active(pw_stream* stream,bool active){
   if(!active && hold_pause){pause_requested=true;return 0;}
   stream->events->state_changed(stream->data,PW_STREAM_STATE_STREAMING,active?PW_STREAM_STATE_STREAMING:PW_STREAM_STATE_PAUSED,nullptr);return 0;
@@ -175,6 +183,18 @@ void acceptance_and_output(){
   assert(process(current,0)==4);assert(std::memcmp(current->bytes,"\11\12\11\12",4)==0);
   auto complete=output.collect();assert(complete.size()==2 && complete[0].disposition==PcmDisposition::cancelled && complete[1].identity.turn=="B2");
   output.end_and_drain();assert(drains==1 && barrier_count>0);output.close();output.close();assert(destroys==1 && stops==1);
+}
+void partial_and_empty_requests(){
+  reset();PipewireOutput output(target,layout(),notify,nullptr);output.open();
+  current->chunk.flags=SPA_CHUNK_FLAG_EMPTY;
+  output.submit(frame(1,"A1",{1,2}));
+  assert(process(current,4)==4 && current->buffer.size==1 && current->submissions==1);
+  assert(current->chunk.flags==SPA_CHUNK_FLAG_NONE && std::memcmp(current->bytes,"\1\2\1\2",4)==0);
+  assert(process(current,3)==0 && current->dequeuable && current->submissions==1);
+  output.submit(frame(2,"A1",{3,4}));output.submit(frame(3,"A1",{5,6}));
+  assert(process(current,3)==8 && current->buffer.size==2 && current->submissions==2);
+  assert(std::memcmp(current->bytes,"\3\4\3\4\5\6\5\6",8)==0);
+  output.end_and_drain();assert(drains==1);output.close();
 }
 void failed_format(){reset();bad_format=true;PipewireOutput output(target,layout(),notify,nullptr);bool failed=false;try{output.open();}catch(const std::exception&){failed=true;}assert(failed);output.close();assert(destroys==1 && stops==1);
   reset();bad_position=true;PipewireOutput unpositioned(target,layout(),notify,nullptr);failed=false;try{unpositioned.open();}catch(const std::exception&){failed=true;}assert(failed);unpositioned.close();assert(destroys==1 && stops==1);}
@@ -230,11 +250,12 @@ void rejected_storage(){
   bool failed=false;try{rejected.open();}catch(const std::exception&){failed=true;}
   assert(failed);pump(current);assert(notifications>0);rejected.close();assert(destroys==1 && stops==1);
   reset();PipewireOutput output(target,layout(),notify,nullptr);output.open();
+  output.submit(frame(1,"A1",{1,2}));
   {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);
     current->events->remove_buffer(current->data,&current->buffer);current->buffer_added=false;
     current->plane.data=nullptr;current->chunk.size=8;current->chunk.offset=2;add_buffer(current);
   }
-  assert(process(current,1)==0);assert(queued_chunk_size==0 && queued_chunk_offset==0 && current->buffer.size==0);
+  assert(process(current,1)==0);assert(current->submissions==1 && queued_chunk_size==0 && queued_chunk_offset==0 && current->buffer.size==0);
   failed=false;try{output.collect();}catch(const std::exception&){failed=true;}assert(failed);output.close();
 }
 void cancel_wait(bool drain_wait){
@@ -443,5 +464,5 @@ extern "C" void mtai_install_fixture(napi_env env,napi_value exports){
 }
 #endif
 #ifndef MTAI_PIPEWIRE_NODE_FIXTURE
-int main(){acceptance_and_output();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
+int main(){acceptance_and_output();partial_and_empty_requests();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
 #endif
