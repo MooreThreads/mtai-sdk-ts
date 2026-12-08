@@ -13,7 +13,8 @@ const layouts=[layout,{...layout,allocation:8n}] as const
 function fixture(){
  const handlers=new Map<string,Function>(),messages:[string,any][]=[];let receive!:(data:{importedSharedTexture:ImportedVideo},message:TextureMessage)=>Promise<void>
  const ports:PreloadPorts={ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
- const bridge=installAvatarBridge({} as HTMLCanvasElement,ports)
+ const canvas = document.createElement('canvas')
+ const bridge=installAvatarBridge(canvas,ports)
  const retired = () => new Promise<void>(resolve => {
    const send = ports.ipc.send
    ports.ipc.send = (channel, payload) => { send(channel, payload); if (channel === avatarChannels.retired) resolve() }
@@ -21,7 +22,7 @@ function fixture(){
  })
  const close=jest.fn(),release=jest.fn(),frame={displayWidth:4,displayHeight:3,close} as unknown as VideoFrame
  const imported={getVideoFrame:()=>frame,release}
- return {bridge,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g',allocation=7n)=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation,sequence},rowOrigin:1})}
+ return {bridge,canvas,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g',allocation=7n)=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation,sequence},rowOrigin:1})}
 }
 beforeEach(()=>{submit.mockReset();dispose.mockReset();resize.mockReset();checkReady.mockReset();defaultIpc.on.mockClear();defaultIpc.invoke.mockClear();expose.mockClear();defaultShared.setSharedTextureReceiver.mockClear()})
 it('window bridge owns the hidden receiver and moves its same-avatar cover without another native attachment',async()=>{
@@ -45,7 +46,7 @@ it('window bridge owns the hidden receiver and moves its same-avatar cover witho
 })
 
 it('default installation adapts Electron ipcRenderer and registers the real receiver entry',async()=>{
- const bridge=installAvatarBridge({} as HTMLCanvasElement);expect(defaultIpc.on).toHaveBeenCalledWith(avatarChannels.prepare,expect.any(Function));expect(defaultShared.setSharedTextureReceiver).toHaveBeenCalled();await bridge.dispose()
+ const bridge=installAvatarBridge(document.createElement('canvas'));expect(defaultIpc.on).toHaveBeenCalledWith(avatarChannels.prepare,expect.any(Function));expect(defaultShared.setSharedTextureReceiver).toHaveBeenCalled();await bridge.dispose()
 })
 it('lost graphics before prepare fails the new target without acknowledging acceptance',async()=>{
  const f=fixture();checkReady.mockImplementation(()=>{throw Error('context lost')});f.handlers.get(avatarChannels.prepare)!(null,{target,layouts});await expect(f.receive(0n)).rejects.toThrow('context lost');expect(f.messages.some(([channel])=>channel===avatarChannels.prepared||channel===avatarChannels.accepted)).toBe(false);expect(f.messages.some(([channel])=>channel===avatarChannels.failed)).toBe(true);await f.bridge.dispose()
@@ -56,6 +57,26 @@ it('explicit retry after joined retirement rebuilds failed graphics without repl
  f.handlers.get(avatarChannels.retire)!(null,target);await Promise.resolve()
  f.handlers.get(avatarChannels.prepare)!(null,{target:{...target,generation:'next'},layouts})
  expect(dispose).toHaveBeenCalledTimes(1);expect(f.messages[f.messages.length-1]).toEqual([avatarChannels.prepared,{target:{...target,generation:'next'}}]);await f.bridge.dispose()
+})
+
+it('reports one restore for the failed canvas after its receiver has retired', async () => {
+ const f = fixture()
+ f.handlers.get(avatarChannels.prepare)!(null, { target, layouts })
+ const loss = new Event('webglcontextlost', { cancelable: true })
+ f.canvas.dispatchEvent(loss)
+ expect(loss.defaultPrevented).toBe(true)
+ await f.retired()
+ const unrelated = document.createElement('canvas')
+ unrelated.dispatchEvent(new Event('webglcontextrestored'))
+ expect(f.messages.filter(([channel]) => channel === avatarChannels.contextRestored)).toEqual([])
+ f.canvas.dispatchEvent(new Event('webglcontextrestored'))
+ f.canvas.dispatchEvent(new Event('webglcontextrestored'))
+ expect(f.messages.filter(([channel]) => channel === avatarChannels.contextRestored))
+   .toEqual([[avatarChannels.contextRestored, { target }]])
+ f.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }))
+ await f.bridge.dispose()
+ f.canvas.dispatchEvent(new Event('webglcontextrestored'))
+ expect(f.messages.filter(([channel]) => channel === avatarChannels.contextRestored)).toHaveLength(1)
 })
 
 it('bridge disposal notifies main before removing its retirement listener',async()=>{

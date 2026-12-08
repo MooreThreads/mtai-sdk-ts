@@ -142,6 +142,7 @@ export function createConversationConnection(options: ConversationOptions) {
     try {
       const message = error instanceof Error ? error.message : ''
       const cause = message.startsWith('PipeWire ') ? 'pipewire-output'
+        : message === 'avatar WebGL context lost' ? 'webgl-context-lost'
         : message.startsWith('connect local media:') ? 'local-media-connect'
         : message === 'avatar renderer unavailable' || message === 'avatar renderer retired' ? 'renderer-unavailable'
         : error instanceof Error ? 'error' : 'unknown'
@@ -197,6 +198,12 @@ export function createConversationConnection(options: ConversationOptions) {
   function observeMedia(event: AvatarMediaEvent) {
     if (disposed || event.generation !== target?.generation) return
     if (event.type === 'failed') { mediaFailed(event.generation, 'host-event', event.error); return }
+    if (event.type === 'contextRestored') {
+      try { options.logger.log('Avatar WebGL context restored', { generation: event.generation }) }
+      catch { /* diagnostic sinks cannot interrupt recovery */ }
+      if (target?.generation === event.generation) observeRecoveryEdge()
+      return
+    }
     if (!mediaHealthy) return
     if (event.sequence <= lastSequence) return
     if (event.sequence !== lastSequence + 1n) { mediaFailed(event.generation, 'sequence-gap', undefined, event.sequence); return }

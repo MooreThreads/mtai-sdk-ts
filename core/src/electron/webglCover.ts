@@ -21,7 +21,12 @@ export class WebGLCover implements FrameCover {
   private hasImage = false
   private failed = false
   private disposed = false
-  private loss = (event: Event) => { event.preventDefault(); this.fail(new Error('avatar WebGL context lost')) }
+  private contextLost = false
+  private loss = (event: Event) => {
+    event.preventDefault()
+    this.contextLost = true
+    this.fail(new Error('avatar WebGL context lost'))
+  }
 
   constructor(private canvas: HTMLCanvasElement, private onFailure: (error: Error) => void,
     private diagnostics?: TextureDiagnosticObserver) {
@@ -98,11 +103,18 @@ export class WebGLCover implements FrameCover {
     if (this.disposed) return
     this.disposed = true
     this.canvas.removeEventListener('webglcontextlost', this.loss)
-    const gl = this.gl
-    if (this.texture) { gl.deleteTexture(this.texture); this.texture = undefined }
-    if (this.buffer) { gl.deleteBuffer(this.buffer); this.buffer = undefined }
-    if (this.program) { gl.useProgram(null); gl.deleteProgram(this.program); this.program = undefined }
-    for (const shader of this.shaders) gl.deleteShader(shader)
+    // Context loss invalidates these handles. Deleting them after restoration
+    // raises INVALID_OPERATION on the new context.
+    if (!this.contextLost) {
+      const gl = this.gl
+      if (this.texture) gl.deleteTexture(this.texture)
+      if (this.buffer) gl.deleteBuffer(this.buffer)
+      if (this.program) { gl.useProgram(null); gl.deleteProgram(this.program) }
+      for (const shader of this.shaders) gl.deleteShader(shader)
+    }
+    this.texture = undefined
+    this.buffer = undefined
+    this.program = undefined
     this.shaders = []; this.hasImage = false
   }
   private draw(identity?: TextureIdentity) {

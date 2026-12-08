@@ -419,6 +419,53 @@ test('initial media failure leaves conversation transport available for explicit
   await f.connection.close()
 })
 
+test.each(['before', 'after'])('WebGL restoration %s failure joins retirement and waits for a replacement frame', async order => {
+  const f = fixture()
+  const first = await f.connected()
+  f.host.frame(first, 1)
+  const statuses: string[] = []
+  f.connection.on('mediaStatus', status => statuses.push(status))
+  const restore = (generation: string) => f.host.listener?.({ type: 'contextRestored', generation })
+  const requested = f.host.nextAttach.promise
+  const stopped = f.host.nextStop.promise
+  const retirement = deferred<void>()
+  const stop = f.host.stop.bind(f.host)
+  jest.spyOn(f.host, 'stop').mockImplementationOnce(async request => {
+    await stop(request)
+    await retirement.promise
+  })
+
+  restore('stale')
+  if (order === 'before') {
+    restore(first.generation)
+    await Promise.resolve()
+    expect(f.host.stops).toEqual([])
+    expect(f.connection.mediaStatus).toBe('ready')
+  }
+  f.host.listener?.({ type: 'failed', generation: first.generation, error: new Error('avatar WebGL context lost') })
+  if (order === 'after') {
+    await Promise.resolve()
+    expect(f.host.stops).toEqual([])
+    expect(f.connection.mediaStatus).toBe('failed')
+    restore(first.generation)
+  }
+  restore(first.generation)
+  expect(await stopped).toEqual({ generation: first.generation, reason: 'detach' })
+  expect(f.host.targets).toEqual([first])
+  retirement.resolve()
+  const replacement = await requested
+  f.host.accept(replacement)
+  restore(first.generation)
+  f.host.frame(first, 2)
+  expect(f.connection.mediaStatus).toBe('loading')
+  f.host.frame(replacement, 1)
+  expect(statuses).toEqual(['ready', 'failed', 'loading', 'ready'])
+  expect(f.host.targets).toEqual([first, replacement])
+  expect(f.output('session.start')).toHaveLength(1)
+  expect(f.ws.close).not.toHaveBeenCalled()
+  await f.connection.close()
+})
+
 describe('device-change avatar recovery', () => {
   const devices = new EventTarget()
   const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')

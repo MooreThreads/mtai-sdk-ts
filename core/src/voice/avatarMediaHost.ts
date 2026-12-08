@@ -20,6 +20,7 @@ export type AvatarMediaEvent =
     turnId?: string, audioActive: boolean,
   }
   | { type: 'failed', generation: string, error: Error }
+  | { type: 'contextRestored', generation: string }
 
 export interface AvatarMediaHost {
   /** Resolves when native output can accept media, independently of visibility

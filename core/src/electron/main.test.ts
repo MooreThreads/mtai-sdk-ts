@@ -8,7 +8,7 @@ const attachment={conversationSessionId:'voice',dh2dSessionId:'dh',generation:'g
 const layout={kind:'layout' as const,target,allocation:7n,width:4,height:3,fourcc:ABGR8888,stride:16n,offset:0n,modifier:0n,extent:48n,rowOrigin:1,colorSpace:1,sampleRate:16000,channels:1,sampleFormat:1}
 const tick=async()=>{for(let i=0;i<12;i++)await Promise.resolve()}
 function fixture(playbackFailure?: Error){
- const handlers=new Map<string,Function>(),windowHandlers=new Map<string,Function>(),sent:any[]=[],controlsIpc=new Map<string,Function>()
+ const handlers=new Map<string,Function>(),windowHandlers=new Map<string,Function>(),appHandlers=new Map<string,Function>(),sent:any[]=[],controlsIpc=new Map<string,Function>()
  const contents={mainFrame:{},send:jest.fn((channel:string,payload:unknown)=>{sent.push([channel,payload])}),on:(name:string,listener:Function)=>{windowHandlers.set(name,listener)},removeListener:(name:string)=>{windowHandlers.delete(name)}}
  const window:AvatarWindow={webContents:contents,on:(name,listener)=>{windowHandlers.set(name,listener)},removeListener:name=>{windowHandlers.delete(name)}}
  let receive!:(event:ConnectionEvent)=>void,audio!:(event:{type:string})=>void
@@ -16,17 +16,18 @@ function fixture(playbackFailure?: Error){
  const playback={submitEligible:jest.fn(),stop:jest.fn(async()=>{}),end:jest.fn(),close:jest.fn(async()=>{})}
  const native:AvatarNative={createConnection:(_path,_wire,callback)=>{receive=callback;return connection},createPlayback:(_wire,callback)=>{if(playbackFailure)throw playbackFailure;audio=callback;return playback},monotonicNs:()=>123n}
  const ports:MainPorts={ipcMain:{handle:(channel,handler)=>{controlsIpc.set(channel,handler)},removeHandler:channel=>{controlsIpc.delete(channel)},on:(channel,handler)=>{handlers.set(channel,handler)},removeListener:channel=>{handlers.delete(channel)}},sharedTexture:{importSharedTexture:options=>({release:()=>options.allReferencesReleased()}),sendSharedTexture:async(_options,message)=>{controls.push(message)}}}
+ ports.app = { on: (name, listener) => { appHandlers.set(name, listener) }, removeListener: name => { appHandlers.delete(name) } }
  const host=installAvatarHost(window,{socketPath:'/trusted',nativeAddonPath:'/unused'},ports,native)
  const ipc=(channel:string,value:unknown,trusted=true)=>handlers.get(channel)?.({sender:trusted?contents:{},senderFrame:contents.mainFrame},value)
- const announce=(event:ConnectionEvent)=>{
+ const announce=(event:ConnectionEvent, layoutTarget = target)=>{
   receive(event)
-  if(event.type==='layout')receive({...event,wire:encodeLocalMedia({...layout,allocation:8n}),fd:44})
+  if(event.type==='layout')receive({...event,wire:encodeLocalMedia({...layout,target:layoutTarget,allocation:8n}),fd:44})
  }
- const acceptBoth=async()=>{
-  ipc(avatarChannels.accepted,{target,allocation:7n});await tick()
-  ipc(avatarChannels.accepted,{target,allocation:8n});await tick()
+ const acceptBoth=async(layoutTarget = target)=>{
+  ipc(avatarChannels.accepted,{target:layoutTarget,allocation:7n});await tick()
+  ipc(avatarChannels.accepted,{target:layoutTarget,allocation:8n});await tick()
  }
- return {host,controlsIpc,contents,handlers,sent,controls,connection,playback,release,ipc,windowHandlers,receive:announce,acceptBoth,audio:()=>audio({type:'audioReady'})}
+ return {host,controlsIpc,contents,handlers,sent,controls,connection,playback,release,ipc,windowHandlers,appHandlers,receive:announce,acceptBoth,audio:()=>audio({type:'audioReady'})}
 }
 it('closed window never sends to destroyed contents and removes host registrations after joined retirement',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow();await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await tick()
@@ -65,6 +66,92 @@ it('authenticates main-frame preparation/submission and resolves only selected A
  f.ipc(avatarChannels.submitted,{identity:message.identity,ok:true});expect(events[0]).toMatchObject({type:'frameApplied',sequence:1n});expect(f.connection.sendControl).toHaveBeenCalledTimes(1)
  const disposal=f.host.dispose();await tick();expect(f.release).not.toHaveBeenCalled();f.ipc(avatarChannels.retired,{target});await disposal;expect(f.release).toHaveBeenCalledTimes(2);expect(f.handlers.size).toBe(0)
 })
+it('routes restoration for the failed attachment until an explicit detach', async () => {
+ const f = fixture(), events: unknown[] = []
+ f.host.subscribe(event => events.push(event))
+ const attaching = f.host.attach(attachment)
+ const failure = expect(attaching).rejects.toThrow()
+ await tick()
+ f.receive({ type: 'layout', wire: encodeLocalMedia(layout), fd: 42 })
+ await tick()
+ f.ipc(avatarChannels.failed, { target, message: 'avatar WebGL context lost' })
+ await failure
+ f.ipc(avatarChannels.contextRestored, { target }, false)
+ f.ipc(avatarChannels.contextRestored, { target: { ...target, attachment: 'other' } })
+ expect(events).toEqual([expect.objectContaining({ type: 'failed', generation: target.generation })])
+ const retirement = f.sent.find(([channel]) => channel === avatarChannels.retire)
+ expect(retirement).toEqual([avatarChannels.retire, target])
+ f.ipc(avatarChannels.failed, { target, message: 'avatar WebGL unhealthy' })
+ expect(events).toHaveLength(1)
+ f.ipc(avatarChannels.retired, { target })
+ await tick()
+ f.ipc(avatarChannels.contextRestored, { target })
+ expect(events[1]).toEqual({ type: 'contextRestored', generation: target.generation })
+ await f.host.stop({ generation: target.generation, reason: 'detach' })
+ f.ipc(avatarChannels.contextRestored, { target })
+ expect(events).toHaveLength(2)
+ await f.host.dispose()
+})
+
+it('GPU process loss joins receiver retirement and allows recovery in the same document', async () => {
+ const f = fixture(), events: unknown[] = []
+ f.host.subscribe(event => events.push(event))
+ const attaching = f.host.attach(attachment)
+ await tick()
+ f.receive({ type: 'layout', wire: encodeLocalMedia(layout), fd: 42 })
+ f.audio()
+ await tick()
+ f.ipc(avatarChannels.prepared, { target })
+ await tick()
+ await f.acceptBoth()
+ f.receive({ type: 'attached' })
+ await attaching
+
+ f.appHandlers.get('child-process-gone')!(null, { type: 'GPU' })
+ await tick()
+ expect(events).toEqual([expect.objectContaining({ type: 'failed', generation: target.generation })])
+ expect(f.sent).toContainEqual([avatarChannels.retire, target])
+ expect(f.release).not.toHaveBeenCalled()
+ f.ipc(avatarChannels.retired, { target })
+ await tick()
+ expect(f.release).toHaveBeenCalledTimes(2)
+ f.ipc(avatarChannels.contextRestored, { target })
+ expect(events[1]).toEqual({ type: 'contextRestored', generation: target.generation })
+
+ const next = { ...target, generation: 'replacement', attachment: 'replacement-a' }
+ const replacing = f.host.attach({ ...attachment, generation: next.generation, attachment: next.attachment })
+ await tick()
+ f.receive({ type: 'layout', wire: encodeLocalMedia({ ...layout, target: next }), fd: 42 }, next)
+ f.audio()
+ await tick()
+ expect(f.sent).toContainEqual([avatarChannels.prepare, expect.objectContaining({ target: next })])
+ f.ipc(avatarChannels.prepared, { target: next })
+ await tick()
+ await f.acceptBoth(next)
+ f.receive({ type: 'attached' })
+ await replacing
+ const disposal = f.host.dispose()
+ await tick()
+ f.ipc(avatarChannels.retired, { target: next })
+ await disposal
+})
+
+it('blocks replacement when receiver retirement fails', async () => {
+ const f = fixture()
+ const attaching = f.host.attach(attachment)
+ const failed = expect(attaching).rejects.toThrow()
+ await tick()
+ f.receive({ type: 'layout', wire: encodeLocalMedia(layout), fd: 42 })
+ await tick()
+ f.ipc(avatarChannels.failed, { target, message: 'avatar WebGL context lost' })
+ await failed
+ const replacing = f.host.attach({ ...attachment, generation: 'replacement' })
+ const rejected = expect(replacing).rejects.toThrow('uncertain import release')
+ f.ipc(avatarChannels.failed, { target, message: 'uncertain import release', retirementFailed: true })
+ await rejected
+ expect(f.release).not.toHaveBeenCalled()
+})
+
 it('navigation during delayed audio acceptance fences the old document and joins without an impossible receiver ack',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow();await tick();f.receive({type:'layout',wire:encodeLocalMedia(layout),fd:42});await tick();f.ipc(avatarChannels.prepared,{target});await tick()
  f.windowHandlers.get('did-start-navigation')!(null,'file:///replacement',false,true);await failure;await tick();f.audio();await tick();await f.host.dispose();expect(f.connection.acceptLayout).not.toHaveBeenCalled();expect(f.release).toHaveBeenCalledTimes(2)

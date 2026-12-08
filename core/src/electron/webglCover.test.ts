@@ -19,13 +19,20 @@ function fixture(options: { compile?: boolean, link?: boolean, texture?: boolean
     getUniformLocation: (_program: unknown, name: string) => ({ name }), activeTexture: jest.fn(), bindTexture: jest.fn(),
     uniform1i: jest.fn(), texParameteri: jest.fn(), pixelStorei: jest.fn(), texImage2D: jest.fn(), finish: jest.fn(), viewport: jest.fn(), drawArrays: jest.fn(),
     isContextLost: () => lost, getError: () => { const result = error; error = 0; return result },
-    deleteTexture: jest.fn(), deleteBuffer: jest.fn(), deleteProgram: jest.fn(() => { deletedProgram = true; reclaim() }), deleteShader: jest.fn((shader: object) => liveShaders.delete(shader)),
+    deleteTexture: jest.fn(), deleteBuffer: jest.fn(), deleteProgram: jest.fn(() => { deletedProgram = true; reclaim() }), deleteShader: jest.fn((shader: object) => { liveShaders.delete(shader) }),
   }
   const canvas = document.createElement('canvas'); canvas.width = 4; canvas.height = 3
   canvas.getContext = jest.fn(() => gl) as unknown as HTMLCanvasElement['getContext']
   const failed = jest.fn()
   return { canvas, gl, failed, retainedGraphics: () => Boolean(currentProgram) || liveShaders.size !== 0 || attachedShaders.size !== 0,
     lose: () => { lost = true; canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })) },
+    restore: () => {
+      lost = false
+      shaders.push({ kind: 'vertex' }, { kind: 'fragment' })
+      for (const remove of [gl.deleteTexture, gl.deleteBuffer, gl.deleteProgram, gl.deleteShader])
+        remove.mockImplementationOnce(() => { error = 1282 })
+      canvas.dispatchEvent(new Event('webglcontextrestored'))
+    },
     error: () => { error = 1282 }, create: (diagnostics?: import('./diagnostics').TextureDiagnosticObserver) => new WebGLCover(canvas, failed, diagnostics) }
 }
 it('copies into independent texture and redraws retained cover without another source upload', () => {
@@ -59,10 +66,15 @@ it('actual upload/draw error reports failure and refuses future use, not healthy
   expect(f.failed).toHaveBeenCalledTimes(1); expect(() => cover.resize(8, 6)).toThrow()
   cover.dispose()
 })
-it('context loss fails once and invalidates retained cover without readback/recovery', () => {
+it('a replacement cover draws on the same canvas after context restoration', () => {
   const f = fixture(), cover = f.create(); cover.submit({} as VideoFrame, 1)
   f.lose(); f.lose(); expect(f.failed).toHaveBeenCalledTimes(1)
-  expect(() => cover.submit({} as VideoFrame, 1)).toThrow(); cover.dispose()
+  f.restore()
+  expect(() => cover.submit({} as VideoFrame, 1)).toThrow()
+  cover.dispose()
+  const replacement = f.create()
+  replacement.submit({} as VideoFrame, 1)
+  expect(f.gl.drawArrays).toHaveBeenCalledTimes(2)
 })
 
 it('marks the exact copy/draw identity, not retained resize, and isolates observer failures', () => {

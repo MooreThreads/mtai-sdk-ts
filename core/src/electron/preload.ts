@@ -9,7 +9,8 @@ import { WebGLCover } from './webglCover'
 
 /** SDK-owned channels, not an unrestricted page-to-native API. */
 export const avatarChannels = Object.freeze({ bridgeChallenge: 'mtai:avatar:bridge-challenge', bridgeReady: 'mtai:avatar:bridge-ready', prepare: 'mtai:avatar:prepare', retire: 'mtai:avatar:retire',
-  prepared: 'mtai:avatar:prepared', disposed: 'mtai:avatar:disposed', accepted: 'mtai:avatar:accepted', retired: 'mtai:avatar:retired', submitted: 'mtai:avatar:submitted', failed: 'mtai:avatar:failed' })
+  prepared: 'mtai:avatar:prepared', disposed: 'mtai:avatar:disposed', accepted: 'mtai:avatar:accepted', retired: 'mtai:avatar:retired', submitted: 'mtai:avatar:submitted', failed: 'mtai:avatar:failed',
+  contextRestored: 'mtai:avatar:context-restored' })
 export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout] }
 export interface PreloadPorts {
   diagnostics?: TextureDiagnosticObserver
@@ -85,14 +86,33 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   let cover = makeCover()
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
+  let graphicsTarget: AttachmentKey | undefined
+  let contextLost = false
   let retirement: Promise<void> | undefined
-  const fail = (error: Error) => { if (prepared && !disposed) ports.ipc.send(avatarChannels.failed, { target: prepared.target, message: error.message }) }
+  const onContextLost = (event: Event) => {
+    event.preventDefault()
+    contextLost = true
+  }
+  const onContextRestored = () => {
+    if (!contextLost) return
+    contextLost = false
+    if (graphicsTarget) ports.ipc.send(avatarChannels.contextRestored, { target: graphicsTarget })
+  }
+  canvas.addEventListener('webglcontextlost', onContextLost)
+  canvas.addEventListener('webglcontextrestored', onContextRestored)
+  const fail = (error: Error, retirementFailed = false) => {
+    if (prepared && !disposed) ports.ipc.send(avatarChannels.failed, { target: prepared.target, message: error.message, retirementFailed })
+  }
   const prepare = (_event: unknown, value: PrepareAvatar) => {
     if (disposed) return
     if (receiver) { fail(new Error('avatar receiver replacement requires joined retirement')); return }
     retirement = undefined
     prepared = value; layout = value.layouts[0]
+    // Retiring the receiver leaves the canvas in place. If a device or manual
+    // retry reaches prepare before restoration, the new target owns the loss.
+    graphicsTarget = value.target
     try {
+      if (contextLost) throw new Error('avatar WebGL context lost')
       if (graphicsFailure) { cover.dispose(); cover = makeCover(); graphicsFailure = undefined }
       cover.checkReady(); cover.resize(value.layouts[0].width, value.layouts[0].height)
     }
@@ -113,7 +133,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   }
   const retire = (_event: unknown, target: AttachmentKey) => {
     if (!prepared || !same(target, prepared.target)) { ports.ipc.send(avatarChannels.retired, { target }); return }
-    void closeReceiver().then(() => ports.ipc.send(avatarChannels.retired, { target })).catch(fail)
+    void closeReceiver().then(() => ports.ipc.send(avatarChannels.retired, { target })).catch(error => fail(error, true))
   }
   ports.ipc.on(avatarChannels.prepare, prepare); ports.ipc.on(avatarChannels.retire, retire)
   ports.sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, message) => {
@@ -132,13 +152,15 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   })
   return {
     resize(width: number, height: number) {
-      if (!layout) return
+      if (!layout || graphicsFailure) return
       const scale = Math.min(width / layout.width, height / layout.height)
       cover.resize(Math.round(layout.width * scale), Math.round(layout.height * scale))
     },
     async dispose() { if (disposed) return closeReceiver()
       ports.ipc.send(avatarChannels.disposed, { target: prepared?.target })
       disposed = true
+      canvas.removeEventListener('webglcontextlost', onContextLost)
+      canvas.removeEventListener('webglcontextrestored', onContextRestored)
       ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
       await closeReceiver(); cover.dispose()
     },

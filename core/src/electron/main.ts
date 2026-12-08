@@ -39,7 +39,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   let navigatingDocument = false, bridgeChallenge: string | undefined, documentRevision = 0
   let documentReady = wait(); documentReady.resolve()
   let retirement: Promise<void> | undefined
-  let revision = 0, requestedGeneration: string | undefined
+  let revision = 0, pendingRevision: number | undefined, requestedGeneration: string | undefined
   const emit = (event: AvatarMediaEvent) => {
     if (!destinationDestroyed) {
       try { window.webContents.send(eventChannel, event.type === 'failed' ? { ...event, error: undefined, message: event.error.message } : event) }
@@ -55,11 +55,23 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     if (trusted(event) && same(value?.identity, pendingTarget)) runtime?.submitted(value.identity, value.ok)
   }
   const onDisposed = (event: MainEvent) => { if (trusted(event)) gone() }
-  const onFailed = (event: MainEvent, value: { target: AttachmentKey, message: string }) => {
-    if (trusted(event) && same(value?.target, pendingTarget)) fail(new Error(value.message))
+  const onFailed = (event: MainEvent, value: { target: AttachmentKey, message: string, retirementFailed?: boolean }) => {
+    if (!trusted(event) || !same(value?.target, pendingTarget)) return
+    const error = new Error(value.message)
+    if (value.retirementFailed) retired?.reject(error)
+    // Only a receiver cleanup error can reject the retirement barrier.
+    else if (!retired && pendingRevision === revision) fail(error)
+  }
+  const onContextRestored = (event: MainEvent, value: { target: AttachmentKey }) => {
+    // A failed runtime may already be retired. Its restore is still relevant
+    // until an explicit detach, a new attach, or loss of this document.
+    if (!disposed && !unavailable && pendingRevision === revision
+        && trusted(event) && same(value?.target, pendingTarget)) {
+      emit({ type: 'contextRestored', generation: value.target.generation })
+    }
   }
   const fail = (error: Error) => {
-    prepared?.reject(error); for (const pending of accepted.values()) pending.reject(error); retired?.reject(error)
+    prepared?.reject(error); for (const pending of accepted.values()) pending.reject(error)
     try { if (runtime) emit({ type: 'failed', generation: runtime.attachment.generation, error }) }
     finally { void closeCurrent().catch(() => {}) }
   }
@@ -71,7 +83,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     void attempt.then(() => { if (runtime === owned) runtime = undefined; retirement = undefined }, () => { retirement = undefined })
     return attempt
   }
-  const gone = () => { documentFailed = true; unavailable = true; documentReady.reject(new Error('avatar renderer unavailable')); retired?.resolve(); fail(new Error('avatar renderer retired')) }
+  const gone = () => { pendingRevision = undefined; documentFailed = true; unavailable = true; documentReady.reject(new Error('avatar renderer unavailable')); retired?.resolve(); fail(new Error('avatar renderer retired')) }
   const bridgeReady = (event: MainEvent, token?: string) => {
     if (!trusted(event) || documentFailed || navigatingDocument || destinationDestroyed) return
     if (bridgeChallenge !== undefined && token !== bridgeChallenge) return
@@ -92,13 +104,20 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
       documentReady = wait(); void documentReady.promise.catch(() => {})
     }
   }
-  const gpuGone = (_event: unknown, details: { type: string }) => { if (details.type === 'GPU') gone() }
+  const gpuGone = (_event: unknown, details: { type: string }) => {
+    // Chromium can restart the GPU process while the document still owns its
+    // receiver. Join the normal retirement and let that canvas report restoration.
+    if (details.type === 'GPU' && runtime && !retirement && pendingRevision === revision) {
+      fail(new Error('avatar WebGL context lost'))
+    }
+  }
   const destroyed = () => {
     destinationDestroyed = true
     try { gone() } finally { void dispose().catch(() => {}) }
   }
   const handlers = [[avatarChannels.bridgeReady, bridgeReady], [avatarChannels.prepared, onPrepared], [avatarChannels.accepted, onAccepted], [avatarChannels.retired, onRetired],
-    [avatarChannels.disposed, onDisposed], [avatarChannels.submitted, onSubmitted], [avatarChannels.failed, onFailed]] as const
+    [avatarChannels.disposed, onDisposed], [avatarChannels.submitted, onSubmitted], [avatarChannels.failed, onFailed],
+    [avatarChannels.contextRestored, onContextRestored]] as const
   for (const [channel, handler] of handlers) ports.ipcMain.on(channel, handler)
   window.webContents.on('did-start-navigation', navigating); window.webContents.on('dom-ready', committed)
   window.webContents.on('render-process-gone', gone); window.webContents.on('preload-error', gone)
@@ -135,6 +154,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
       if (disposed || operation !== revision) throw new Error('avatar attachment superseded')
       prepared = retired = undefined; accepted.clear()
       pendingTarget = { sessionId: attachment.dh2dSessionId, generation: attachment.generation, attachment: attachment.attachment }
+      pendingRevision = operation
       const destination = {
         get frame() { return window.webContents.mainFrame },
         async prepare(target: AttachmentKey, layouts: readonly [Layout, Layout]) {
