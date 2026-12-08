@@ -75,8 +75,8 @@ test('prepare owns resources before capture; ack precedes PCM; stop gates withou
 test('late prepare completion cannot resurrect resources and errors are sanitized', async () => {
   const sent: any[] = []
   let ready!: () => void
-  const stop = jest.fn()
-  const control = createVoiceInputControl({ sessionId: 's',
+  const stop = jest.fn(), onPrepared = jest.fn()
+  const control = createVoiceInputControl({ sessionId: 's', onPrepared,
     create: () => ({ ready: new Promise<void>(resolve => { ready = resolve }), stop, setOnPcm() {} }),
     send: frame => sent.push(frame) })
   const id = { session_id: 's', state_epoch: 'e', source_revision: 2 }
@@ -87,6 +87,7 @@ test('late prepare completion cannot resurrect resources and errors are sanitize
   for (let i = 0; i < 8; i++) await Promise.resolve()
   expect(sent.map(f => f.type)).toEqual(['audio.input.released'])
   expect(stop).toHaveBeenCalledTimes(1)
+  expect(onPrepared).not.toHaveBeenCalled()
 })
 
 test('post-ready source loss retires capture, reports sanitized error, fences late PCM', async () => {

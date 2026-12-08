@@ -5,6 +5,7 @@ export function createVoiceInputControl(options: {
   sessionId: string,
   create: (onPcm: (data: Uint8Array) => void, onLost: () => void) => VoiceMicrophone,
   send: (frame: any) => void,
+  onPrepared?: () => void,
 }) {
   let current: { session_id: string, state_epoch: string, source_revision: number } | undefined
   let microphone: VoiceMicrophone | undefined
@@ -68,7 +69,9 @@ export function createVoiceInputControl(options: {
           if (disposed || token !== generation) return
           release()
           options.send({ type: 'audio.input.error', ...identity, code: created ? 'initialization_failed' : 'unavailable' })
+          return
         }
+        if (!disposed && token === generation) options.onPrepared?.()
       })()
       return true
     }

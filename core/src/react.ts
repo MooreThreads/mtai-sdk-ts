@@ -19,5 +19,9 @@ export function Avatar({ session, onStatusChange, style }: {
   useEffect(() => session.on('mediaStatus', value => { setStatus(value); callback.current?.(value) }), [session])
   return createElement('div', { style: { position: 'absolute', inset: 0, width: '100%', height: '100%', ...style } },
     createElement('div', { id, style: { width: '100%', height: '100%' } }),
-    status === 'failed' ? createElement('div', { role: 'alert', style: { position: 'absolute', bottom: 0, left: 0, right: 0, color: 'white', background: '#702020', padding: '8px' } }, 'Avatar media unavailable') : null)
+    status === 'failed' ? createElement('div', { style: { position: 'absolute', bottom: 0, left: 0, right: 0, color: 'white', background: '#702020', padding: '8px' } },
+      createElement('div', { role: 'alert' }, 'Avatar media unavailable'),
+      createElement('button', { type: 'button', onClick: () => {
+        if (session.mediaStatus === 'failed') void session.attachMedia().catch(() => {})
+      } }, 'Retry avatar')) : null)
 }

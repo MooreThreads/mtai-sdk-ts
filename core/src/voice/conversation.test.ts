@@ -419,6 +419,126 @@ test('initial media failure leaves conversation transport available for explicit
   await f.connection.close()
 })
 
+describe('device-change avatar recovery', () => {
+  const devices = new EventTarget()
+  const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+  const deviceChange = () => devices.dispatchEvent(new Event('devicechange'))
+  beforeEach(() => Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: devices }))
+  afterEach(() => {
+    if (original) Object.defineProperty(navigator, 'mediaDevices', original)
+    else Reflect.deleteProperty(navigator, 'mediaDevices')
+  })
+
+  test.each(['before', 'after'])('an edge %s failure recovers only the affected attachment', async order => {
+    const error = jest.fn()
+    const microphoneFactory = jest.fn()
+    const f = fixture({ logger: { ...logger, error }, microphoneFactory })
+    const first = await f.connected()
+    f.host.frame(first, 1, 'A0')
+    const statuses: string[] = []
+    f.connection.on('mediaStatus', status => statuses.push(status))
+    if (order === 'before') {
+      deviceChange()
+      await Promise.resolve()
+      expect(f.host.stops).toEqual([])
+      expect(f.connection.mediaStatus).toBe('ready')
+    }
+    const fail = (target: AvatarAttachment) => f.host.listener?.({ type: 'failed', generation: target.generation,
+      error: new Error('PipeWire output failed: private native detail') })
+    const requested = f.host.nextAttach.promise
+    fail(first)
+    expect(f.connection.mediaStatus).toBe('failed')
+    expect(error.mock.calls).toEqual([['Avatar media failure', {
+      generation: first.generation, origin: 'host-event', cause: 'pipewire-output',
+    }]])
+    if (order === 'after') deviceChange()
+    deviceChange()
+    const replacement = await requested
+    expect(f.host.stops).toEqual([{ generation: first.generation, reason: 'detach' }])
+    fail(first)
+    f.host.frame(first, 2, 'B1')
+    expect(f.connection.mediaStatus).toBe('loading')
+    f.host.accept(replacement)
+    expect(f.connection.mediaStatus).toBe('loading')
+    f.host.frame(replacement, 1, 'A0')
+    expect(statuses).toEqual(['ready', 'failed', 'loading', 'ready'])
+    fail(replacement)
+    await Promise.resolve()
+    expect(f.connection.mediaStatus).toBe('failed')
+    expect(f.host.targets).toHaveLength(2)
+    expect(f.host.stops).toHaveLength(1)
+    expect(microphoneFactory).not.toHaveBeenCalled()
+    expect(f.output('playback.ended')).toEqual([])
+    expect(f.output('session.start')).toHaveLength(1)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    await f.connection.close()
+  })
+
+  test('detach requested by a failure subscriber cancels recovery', async () => {
+    const f = fixture()
+    const first = await f.connected()
+    deviceChange()
+    let detached: Promise<void> | undefined
+    f.connection.on('mediaStatus', status => {
+      if (status === 'failed') detached = f.connection.detachMedia()
+    })
+    f.host.frame(first, 2)
+    expect(detached).toBeDefined()
+    await detached
+    deviceChange()
+    await Promise.resolve()
+    expect(f.host.targets).toEqual([first])
+    expect(f.connection.mediaStatus).toBe('loading')
+    expect(f.ws.close).not.toHaveBeenCalled()
+    await f.connection.close()
+  })
+})
+
+test('successful client reprepare recovers failed avatar without admitting capture or replacing the socket', async () => {
+  const ready = deferred<void>()
+  let lost!: () => void
+  const firstMic = { ready: Promise.resolve(), stop: jest.fn(async () => {}), setOnPcm: jest.fn() }
+  const secondMic = { ...firstMic, ready: ready.promise }
+  const create = jest.fn().mockImplementationOnce((_, onLost) => { lost = onLost; return firstMic })
+    .mockReturnValueOnce(secondMic)
+  const f = fixture({ microphoneFactory: create })
+  const first = await f.connected()
+  const id = { session_id: 'voice', state_epoch: 'epoch', source_revision: 1 }
+  const prepared = f.ws.next('audio.input.ready')
+  f.ws.message({ type: 'audio.input.prepare', ...id })
+  await prepared
+  f.host.frame(first, 1, 'A0')
+  lost()
+  expect(f.output('audio.input.error')).toEqual([{ type: 'audio.input.error', ...id, code: 'device_lost' }])
+  expect(f.connection.mediaStatus).toBe('ready')
+  f.host.frame(first, 3, 'B1')
+  expect(f.connection.mediaStatus).toBe('failed')
+  // The initial preparation happened on this generation and is an opportunity
+  // to recover it. Finish that retry before testing a later client reprepare.
+  const second = await f.host.nextAttach.promise
+  f.host.accept(second)
+  f.host.frame(second, 1, 'A0')
+  f.host.frame(second, 3, 'B1')
+  const requested = f.host.nextAttach.promise
+  const preparedAgain = f.ws.next('audio.input.ready')
+  f.ws.message({ type: 'audio.input.prepare', ...id, source_revision: 2 })
+  expect(f.connection.mediaStatus).toBe('failed')
+  expect(f.output('audio.input.ready')).toHaveLength(1)
+  ready.resolve()
+  expect(await preparedAgain).toMatchObject({ source_revision: 2 })
+  const replacement = await requested
+  f.host.accept(replacement)
+  f.host.frame(replacement, 1, 'A0')
+  expect(f.connection.mediaStatus).toBe('ready')
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(f.output('capture.started')).toEqual([])
+  expect(f.output('audio.input.delta')).toEqual([])
+  expect(f.output('playback.ended')).toEqual([])
+  expect(f.output('session.start')).toHaveLength(1)
+  expect(f.ws.close).not.toHaveBeenCalled()
+  await f.connection.close()
+})
+
 test('missing applied-frame observation fails media without inventing a turn boundary', async () => {
   const f = fixture(); const t = await f.connected()
   f.host.frame(t, 1, 'A0')

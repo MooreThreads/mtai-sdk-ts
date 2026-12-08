@@ -46,9 +46,8 @@ export type ConversationOptions = {
 }
 
 /** Owns one voice-WebSocket attempt, independently of media presentation.
- * No RTC/stripe/pixel/native implementation, timer, retry or queue bound lives
- * here. The existing session coordinator retains its connection timeout/retry
- * placement; media reattachment never closes conversation-owned QR/tools.
+ * The session coordinator owns connection timeouts and retries. Local media
+ * recovery stays with this attempt and preserves conversation-owned QR/tools.
  */
 export function createConversationConnection(options: ConversationOptions) {
   const sessionId = options.voice.sessionId
@@ -88,6 +87,8 @@ export function createConversationConnection(options: ConversationOptions) {
   let retirement: Promise<void> | undefined
   let mediaTransition: Promise<void> = Promise.resolve()
   let mediaRevision = 0
+  let recoveryEdge = false
+  let recoveryRequested: AvatarAttachment | undefined
   const stops = new Set<Promise<void>>()
   const outbound: (string | Uint8Array)[] = []
   const accepted = new Set<string>(), reported = new Set<string>()
@@ -110,6 +111,7 @@ export function createConversationConnection(options: ConversationOptions) {
   }
   const adapter = createVoiceMessageAdapter({ sessionId, onClientSend: frame => sendFrame(JSON.stringify(frame)) })
   const input = createVoiceInputControl({ sessionId,
+    onPrepared: observeRecoveryEdge,
     send: frame => sendFrame(frame instanceof Uint8Array ? frame : JSON.stringify(frame)),
     create: (onPcm, onLost) => {
     if (options.microphoneFactory) return options.microphoneFactory(onPcm, onLost)
@@ -135,18 +137,41 @@ export function createConversationConnection(options: ConversationOptions) {
   function offMediaStatus(handler?: (status: AvatarStatus) => void) {
     mediaStatusListeners = handler ? mediaStatusListeners.filter(listener => listener !== handler) : []
   }
-  function mediaFailed(generation: string) {
-    if (disposed || target?.generation !== generation) return
-    mediaHealthy = false
-    setMediaStatus('failed') // not conversation failure and not QR disposal
+  function logMediaFailure(generation: string, origin: 'host-event' | 'attach' | 'sequence-gap' | 'stop',
+    error?: unknown, sequence?: bigint) {
+    try {
+      const message = error instanceof Error ? error.message : ''
+      const cause = message.startsWith('PipeWire ') ? 'pipewire-output'
+        : message.startsWith('connect local media:') ? 'local-media-connect'
+        : message === 'avatar renderer unavailable' || message === 'avatar renderer retired' ? 'renderer-unavailable'
+        : error instanceof Error ? 'error' : 'unknown'
+      const detail = sequence === undefined ? { cause }
+        : { expectedSequence: (lastSequence + 1n).toString(), observedSequence: sequence.toString() }
+      options.logger.error('Avatar media failure', { generation, origin, ...detail })
+    } catch { /* diagnostic sinks cannot interrupt media state changes */ }
   }
-  function ownStop(operation: Promise<void>, generation: string) {
-    stops.add(operation)
-    void operation.then(() => stops.delete(operation), () => {
-      // Keep rejected retirement owned until close can report the failure.
-      mediaFailed(generation)
-    })
-    return operation
+  function mediaFailed(generation: string, origin: 'host-event' | 'attach' | 'sequence-gap' | 'stop',
+    error?: unknown, sequence?: bigint) {
+    if (disposed || target?.generation !== generation || !mediaHealthy) return
+    const revision = mediaRevision
+    mediaHealthy = false
+    logMediaFailure(generation, origin, error, sequence)
+    if (disposed || target?.generation !== generation) return
+    setMediaStatus('failed')
+    if (revision === mediaRevision) recoverFailedMedia()
+  }
+  function observeRecoveryEdge() {
+    if (disposed || !target) return
+    recoveryEdge = true
+    recoverFailedMedia()
+  }
+  function recoverFailedMedia() {
+    if (disposed || !target || mediaStatus !== 'failed' || !recoveryEdge || recoveryRequested === target) return
+    // Keep one opportunity for this attachment, including an edge that
+    // precedes its failure. A replacement starts with no inherited edge.
+    recoveryRequested = target
+    recoveryEdge = false
+    void attachMedia()
   }
   function stopMedia(request: Parameters<AvatarMediaHost['stop']>[0]) {
     // A native adapter can fail synchronously as well as reject asynchronously.
@@ -154,7 +179,13 @@ export function createConversationConnection(options: ConversationOptions) {
     let operation: Promise<void>
     try { operation = options.mediaHost.stop(request) }
     catch (error) { operation = Promise.reject(error) }
-    return ownStop(operation, request.generation)
+    stops.add(operation)
+    void operation.then(() => stops.delete(operation), error => {
+      // A rejected retirement remains owned until close can report it.
+      if (request.reason === 'detach') logMediaFailure(request.generation, 'stop', error)
+      else mediaFailed(request.generation, 'stop', error)
+    })
+    return operation
   }
   function acknowledge(turnId: string, applied = false) {
     if (disposed || reported.has(turnId) || (adapter.serviceNegotiated() && !accepted.has(turnId))) return
@@ -165,10 +196,10 @@ export function createConversationConnection(options: ConversationOptions) {
   }
   function observeMedia(event: AvatarMediaEvent) {
     if (disposed || event.generation !== target?.generation) return
-    if (event.type === 'failed') { mediaFailed(event.generation); return }
+    if (event.type === 'failed') { mediaFailed(event.generation, 'host-event', event.error); return }
     if (!mediaHealthy) return
     if (event.sequence <= lastSequence) return
-    if (event.sequence !== lastSequence + 1n) { mediaFailed(event.generation); return }
+    if (event.sequence !== lastSequence + 1n) { mediaFailed(event.generation, 'sequence-gap', undefined, event.sequence); return }
     lastSequence = event.sequence
     // Commit the already-applied observation before readiness subscribers can
     // detach/remount the view; they cannot retroactively unplay a valid A→B.
@@ -179,6 +210,8 @@ export function createConversationConnection(options: ConversationOptions) {
     setMediaStatus('ready')
   }
   const unsubscribeMedia = options.mediaHost.subscribe(observeMedia)
+  const mediaDevices = globalThis.navigator?.mediaDevices
+  mediaDevices?.addEventListener('devicechange', observeRecoveryEdge)
 
   function attachMedia(): Promise<void> {
     const revision = ++mediaRevision
@@ -199,15 +232,17 @@ export function createConversationConnection(options: ConversationOptions) {
         const next: AvatarAttachment = { conversationSessionId: sessionId, dh2dSessionId: canonical, avatarId: options.videoId,
           generation: identity, attachment: identity }
         target = next
+        recoveryRequested = undefined
+        recoveryEdge = false
         lastSequence = 0n
         // Acceptance can emit sequence 1 before the await continuation.
         // The captured target already fences that healthy observation.
         mediaHealthy = true
         try {
           await options.mediaHost.attach(next)
-        } catch {
-          mediaFailed(next.generation)
-          return // caller can explicitly retry failed local attachment
+        } catch (error) {
+          mediaFailed(next.generation, 'attach', error)
+          return
         }
         if (target !== next || !mediaHealthy) return
       }
@@ -406,6 +441,7 @@ export function createConversationConnection(options: ConversationOptions) {
     retirement = (async () => {
       const results = await Promise.allSettled([
         Promise.resolve().then(unsubscribeMedia),
+        Promise.resolve().then(() => mediaDevices?.removeEventListener('devicechange', observeRecoveryEdge)),
         Promise.resolve().then(() => ws.close()),
         Promise.resolve().then(() => ownedBinding?.dispose()),
         Promise.resolve().then(() => input.dispose()),
