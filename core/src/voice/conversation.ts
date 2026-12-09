@@ -79,6 +79,7 @@ export function createConversationConnection(options: ConversationOptions) {
   const evt = events<ConversationEvents>()
   let disposed = false, protocolConfirmed = false, startSent = false
   let canonical: string | undefined
+  let localMediaVersion: 2 | 3 = 2
   let target: AvatarAttachment | undefined
   let mediaHealthy = false, mediaStatus: AvatarStatus = 'loading'
   let mediaStatusRevision = 0
@@ -205,6 +206,7 @@ export function createConversationConnection(options: ConversationOptions) {
       return
     }
     if (!mediaHealthy) return
+    if (event.type === 'pictureApplied') { setMediaStatus('ready'); return }
     if (event.sequence <= lastSequence) return
     if (event.sequence !== lastSequence + 1n) { mediaFailed(event.generation, 'sequence-gap', undefined, event.sequence); return }
     lastSequence = event.sequence
@@ -237,7 +239,7 @@ export function createConversationConnection(options: ConversationOptions) {
         if (disposed || revision !== mediaRevision) return
         const identity = (options.attachmentIdFactory ?? (() => crypto.randomUUID()))()
         const next: AvatarAttachment = { conversationSessionId: sessionId, dh2dSessionId: canonical, avatarId: options.videoId,
-          generation: identity, attachment: identity }
+          generation: identity, attachment: identity, localMediaVersion }
         target = next
         recoveryRequested = undefined
         recoveryEdge = false
@@ -255,7 +257,8 @@ export function createConversationConnection(options: ConversationOptions) {
       }
       if (disposed || revision !== mediaRevision) return
       if (!startSent) {
-        ws.send(JSON.stringify(adapter.startFrame()))
+        const start = adapter.startFrame()
+        ws.send(JSON.stringify(localMediaVersion === 3 ? { ...start, playback_attachment: target.attachment } : start))
         startSent = true
       }
     })
@@ -352,6 +355,7 @@ export function createConversationConnection(options: ConversationOptions) {
           || !message.session_id || message.session_id === '.' || message.session_id === '..') {
         protocolError('canonical DH2D session-ready expected'); return
       }
+      localMediaVersion = message.local_media_version === 3 ? 3 : 2
       canonical = message.session_id
       void attachMedia().catch(error => fail(error instanceof Error ? error : new Error('media retirement failed')))
       return
@@ -404,6 +408,20 @@ export function createConversationConnection(options: ConversationOptions) {
       }
       if (!reported.has(turnId)) accepted.add(turnId)
     }
+    if (message.type === 'playback.lifecycle') {
+      const turn = message.turn_id
+      const reason = message.reason
+      if (message.session_id === sessionId && message.state === 'ended'
+          && typeof turn === 'string' && accepted.has(turn)
+          && (!adapter.serviceNegotiated() || message.generation === outputGeneration.get(turn))
+          && (reason === 'played' || reason === 'stopped' || reason === 'owner_lost')) {
+        reported.add(turn)
+        accepted.delete(turn)
+        tracker.endAcceptedTurn(turn)
+        adapter.settleAvatarTurn(turn, reason)
+      }
+      return
+    }
     if (message.type === 'playback.stop' && 'disposition' in message) {
       if (adapter.serviceNegotiated() && message.disposition === 'retire'
           && message.session_id === sessionId && typeof message.turn_id === 'string' && message.turn_id) {
@@ -411,6 +429,7 @@ export function createConversationConnection(options: ConversationOptions) {
         reported.add(turnId)
         accepted.delete(turnId)
         tracker.endAcceptedTurn(turnId)
+        adapter.settleAvatarTurn(turnId, 'stopped')
         if (target) stopMedia({ generation: target.generation, turnId, reason: 'interrupt' })
       }
       return

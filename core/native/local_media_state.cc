@@ -32,6 +32,20 @@ void validate_allocation(const Layout& p,int descriptor) {
   if(extent==0){extent=lseek(descriptor,0,SEEK_END);if(extent<0)throw std::system_error(errno,std::generic_category(),"allocation extent");}
   require(extent>=0 && uint64_t(extent)>=p.extent,"descriptor is smaller than allocation layout");
 }
+void OutputResolver::accept_audio(const AudioRange& audio) {
+  require(attached(), "audio before attachment or after EOS");
+  const auto stride = uint64_t(layouts_.at(canonical_).channels) * 2;
+  require(audio.sample_start == samples_ && audio.sample_count > 0, "noncontiguous audio range");
+  require(audio.sample_count <= maximum - samples_ && audio.sample_count <= maximum / stride &&
+          audio.pcm.size() == audio.sample_count * stride, "invalid audio range");
+  samples_ += audio.sample_count;
+}
+void OutputResolver::accept_picture(const Picture& picture) {
+  require(attached() && layouts_.count(picture.allocation), "picture outside matching attachment");
+  require(sequence_ < maximum && picture.sequence == sequence_ + 1, "noncontiguous picture sequence");
+  require(picture.sample_position < samples_, "picture precedes committed audio");
+  sequence_ = picture.sequence;
+}
 std::optional<ResolvedFrame> OutputResolver::accept(Record record,uint64_t received_ns) {
   if(!(record.target==target_))return {};
   require(!ended_,"attachment has ended");

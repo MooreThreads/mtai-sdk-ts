@@ -148,6 +148,7 @@ int pw_stream_connect(pw_stream* stream,pw_direction direction,uint32_t id,pw_st
   if(!hold_buffer)add_buffer(stream);
   {std::lock_guard<std::mutex> lock(setup_mutex);current=stream;connected=true;}setup_changed.notify_all();return 0;
 }
+int pw_stream_get_time_n(pw_stream*, pw_time*, size_t) { return -ENODATA; }
 pw_loop* pw_stream_get_data_loop(pw_stream* stream){assert(pw_lock_depth);return &stream->owner->loop;}
 pw_buffer* pw_stream_dequeue_buffer(pw_stream* stream){if(!stream->dequeuable)return nullptr;stream->dequeuable=false;return &stream->buffer;}
 int pw_stream_queue_buffer(pw_stream* stream,pw_buffer*){queued_chunk_size=stream->chunk.size;queued_chunk_offset=stream->chunk.offset;return 0;}
@@ -196,6 +197,25 @@ void delayed_pause_and_drain(){
   assert(!finished);
   {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);current->events->drained(current->data);}
   draining.join();assert(finished && drains==1);output.close();
+}
+void timeline_tail_drain() {
+  reset();
+  hold_drain = true;
+  PipewireOutput output(target, layout(), notify, nullptr);
+  output.open();
+  output.submit(AudioRange{0, 3, {1, 2, 3, 4, 5, 6}});
+  output.begin_end();
+  assert(process(current, 4) == 12);
+  assert(!output.advance_drain() && !drain_requested);
+  process(current, 4);
+  assert(drain_requested && !output.advance_drain());
+  auto before = output.take_position();
+  assert(!before || !before->valid || before->sample_position < 3);
+  current->events->drained(current->data);
+  assert(output.advance_drain());
+  auto final = output.take_position();
+  assert(final && final->sample_position == 3 && final->valid && final->observed_ns > 0);
+  output.close();
 }
 void failed_close_retry(){
   reset();PipewireOutput output(target,layout(),notify,nullptr);output.open();fail_disconnect=true;
@@ -443,5 +463,5 @@ extern "C" void mtai_install_fixture(napi_env env,napi_value exports){
 }
 #endif
 #ifndef MTAI_PIPEWIRE_NODE_FIXTURE
-int main(){acceptance_and_output();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
+int main(){timeline_tail_drain();acceptance_and_output();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
 #endif

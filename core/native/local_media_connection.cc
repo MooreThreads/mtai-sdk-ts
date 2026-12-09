@@ -15,10 +15,10 @@ uint64_t now() {
 }
 void checked(int status){if(status<0)throw std::runtime_error(uv_strerror(status));}
 }
-LocalConnection::LocalConnection(Descriptor socket,Target target,ConnectionEvents events)
-  :socket_(std::move(socket)),target_(std::move(target)),events_(std::move(events)),resolver_(target_) {}
-std::shared_ptr<LocalConnection> LocalConnection::open(uv_loop_t* loop,Descriptor socket,Target target,ConnectionEvents events) {
-  auto owner=std::shared_ptr<LocalConnection>(new LocalConnection(std::move(socket),std::move(target),std::move(events)));
+LocalConnection::LocalConnection(Descriptor socket,Target target,ConnectionEvents events, uint16_t version)
+  :version_(version),socket_(std::move(socket), version),target_(std::move(target)),events_(std::move(events)),resolver_(target_) {}
+std::shared_ptr<LocalConnection> LocalConnection::open(uv_loop_t* loop,Descriptor socket,Target target,ConnectionEvents events, uint16_t version) {
+  auto owner=std::shared_ptr<LocalConnection>(new LocalConnection(std::move(socket),std::move(target),std::move(events),version));
   owner->keepalive_=owner;
   try {owner->start(loop);}catch(const std::exception& error){owner->fail(error.what());}
   return owner;
@@ -40,9 +40,11 @@ void LocalConnection::accept_layout(uint64_t allocation) {
   accepted_.insert(allocation);send_control({target_,Ready{allocation}});
 }
 void LocalConnection::send_control(Record record) {
-  if(closing_ || eof_)throw ProtocolError("send after connection close");
+  if(closing_ || eof_ || finishing_)throw ProtocolError("send after connection close");
   if(!(record.target==target_))throw ProtocolError("outgoing target mismatch");
-  if(!std::holds_alternative<Ready>(record.payload) && !std::holds_alternative<ReuseAck>(record.payload)
+  const bool media_control = version_ == 2 ? std::holds_alternative<ReuseAck>(record.payload) :
+      std::holds_alternative<OutputPosition>(record.payload) || std::holds_alternative<PictureReleased>(record.payload);
+  if(!std::holds_alternative<Ready>(record.payload) && !media_control
      && !std::holds_alternative<Detach>(record.payload) && !std::holds_alternative<Failure>(record.payload))
     throw ProtocolError("unsupported outgoing control");
   if(auto* ready=std::get_if<Ready>(&record.payload))
@@ -63,6 +65,11 @@ void LocalConnection::write() {
       orderly_eof();return;
     }
     writes_.pop_front();
+  }
+  if (finishing_ && writes_.empty()) {
+    finish_result_ = eof_ ? FinishResult::peer_gone : FinishResult::sent;
+    close();
+    return;
   }
   if(!closing_ && !eof_)checked(uv_poll_start(&poll_,UV_READABLE|(writes_.empty()?0:UV_WRITABLE),polled));
 }
@@ -85,6 +92,11 @@ void LocalConnection::poll(int status,int events) {
 void LocalConnection::orderly_eof() {
   if(!eos_received_)throw ProtocolError("producer disconnected before EOS");
   eof_=true;writes_.clear();checked(uv_poll_stop(&poll_));
+  if (version_ == 3 && events_.peer_ended) events_.peer_ended();
+  if (finishing_) {
+    finish_result_ = FinishResult::peer_gone;
+    close();
+  }
   // Keep B-gated media and final EOS signal; undeliverable controls are not
   // acknowledged. Socket/handles retire only through explicit joined close.
 }
@@ -104,6 +116,18 @@ void LocalConnection::consume(Received received) {
   }
   if(auto* failure=std::get_if<Failure>(&received.record.payload))throw ProtocolError(failure->message);
   if(auto* detach=std::get_if<Detach>(&received.record.payload))throw ProtocolError("producer detached: "+detach->reason);
+  if (auto* audio = std::get_if<AudioRange>(&received.record.payload)) {
+    resolver_.accept_audio(*audio);
+    if (!events_.audio) throw ProtocolError("missing audio owner");
+    events_.audio(std::move(*audio));
+    return;
+  }
+  if (auto* picture = std::get_if<Picture>(&received.record.payload)) {
+    resolver_.accept_picture(*picture);
+    if (!events_.picture) throw ProtocolError("missing picture owner");
+    events_.picture(*picture);
+    return;
+  }
   bool eos=std::holds_alternative<Eos>(received.record.payload);
   auto resolved=resolver_.accept(std::move(received.record),received.received_ns);
   if(resolved)frames_.push_back(std::move(*resolved));
@@ -138,6 +162,11 @@ void LocalConnection::fail(const std::string& message) noexcept {
   // Fence before external callback; reentrant close cannot emit twice.
   close();
   try {if(events_.failure)events_.failure(message);}catch(...) {}
+}
+void LocalConnection::finish() {
+  if (version_ != 3 || !eos_received_ || closing_) throw ProtocolError("finish requires accepted timeline EOS");
+  finishing_ = true;
+  try { write(); } catch (const std::exception& error) { fail(error.what()); }
 }
 void LocalConnection::close() {
   if(closing_)return;

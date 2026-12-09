@@ -54,6 +54,9 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   const onSubmitted = (event: MainEvent, value: { identity: TextureIdentity, ok: boolean }) => {
     if (trusted(event) && same(value?.identity, pendingTarget)) runtime?.submitted(value.identity, value.ok)
   }
+  const onUnseen = (event: MainEvent, value: { identity: TextureIdentity }) => {
+    if (trusted(event) && same(value?.identity, pendingTarget)) runtime?.retiredUnseen(value.identity)
+  }
   const onDisposed = (event: MainEvent) => { if (trusted(event)) gone() }
   const onFailed = (event: MainEvent, value: { target: AttachmentKey, message: string, retirementFailed?: boolean }) => {
     if (!trusted(event) || !same(value?.target, pendingTarget)) return
@@ -116,7 +119,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     try { gone() } finally { void dispose().catch(() => {}) }
   }
   const handlers = [[avatarChannels.bridgeReady, bridgeReady], [avatarChannels.prepared, onPrepared], [avatarChannels.accepted, onAccepted], [avatarChannels.retired, onRetired],
-    [avatarChannels.disposed, onDisposed], [avatarChannels.submitted, onSubmitted], [avatarChannels.failed, onFailed],
+    [avatarChannels.unseen, onUnseen], [avatarChannels.disposed, onDisposed], [avatarChannels.submitted, onSubmitted], [avatarChannels.failed, onFailed],
     [avatarChannels.contextRestored, onContextRestored]] as const
   for (const [channel, handler] of handlers) ports.ipcMain.on(channel, handler)
   window.webContents.on('did-start-navigation', navigating); window.webContents.on('dom-ready', committed)
@@ -157,12 +160,15 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
       pendingRevision = operation
       const destination = {
         get frame() { return window.webContents.mainFrame },
-        async prepare(target: AttachmentKey, layouts: readonly [Layout, Layout]) {
+        async prepare(target: AttachmentKey, layouts: readonly [Layout, Layout], version: 2 | 3 = 2) {
           if (documentFailed) throw new Error('avatar renderer unavailable')
           prepared = wait()
           await Promise.race([documentReady.promise, prepared.promise])
           if (unavailable) throw new Error('avatar renderer unavailable')
-          window.webContents.send(avatarChannels.prepare, { target, layouts }); return prepared.promise
+          window.webContents.send(avatarChannels.prepare, { target, layouts, version }); return prepared.promise
+        },
+        outputPosition(target: AttachmentKey, samplePosition: bigint, valid: boolean) {
+          window.webContents.send(avatarChannels.position, { target, samplePosition, valid })
         },
         accepted(_target: AttachmentKey, allocation: bigint) {
           const pending = wait(); accepted.set(allocation, pending); return pending.promise
@@ -174,7 +180,8 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
           retired = wait(); window.webContents.send(avatarChannels.retire, target); return retired.promise
         },
       }
-      runtime = new AttachmentRuntime(attachment, options.socketPath, native, ports.sharedTexture, destination, emit, options.diagnostics)
+      runtime = new AttachmentRuntime(attachment, options.socketPath, native, ports.sharedTexture, destination, emit, options.diagnostics, options.nativeAddonPath,
+        () => { void closeCurrent().catch(error => emit({ type: 'failed', generation: attachment.generation, error })) })
       return runtime.attach()
     },
     async stop(request) {

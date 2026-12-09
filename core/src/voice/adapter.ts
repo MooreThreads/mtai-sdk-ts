@@ -522,11 +522,14 @@ export function createVoiceMessageAdapter(options: VoiceMessageAdapterOptions) {
       }
       return
     }
-    if (turnId !== acceptedTurnId) {
-      const generation = pendingSleepStop.generation
-      pendingSleepStop = undefined
-      sendDeferred(generation, { type: 'conversation.stop', session_id: sessionId })
-    }
+    if (turnId !== acceptedTurnId) settleAvatarTurn(acceptedTurnId, 'played')
+  }
+
+  function settleAvatarTurn(turnId: string, reason: 'played' | 'stopped' | 'owner_lost') {
+    const pending = pendingSleepStop
+    if (!pending || pending.generation !== pendingMessageGeneration || pending.acceptedTurnId !== turnId) return
+    pendingSleepStop = undefined
+    if (reason === 'played') sendDeferred(pending.generation, { type: 'conversation.stop', session_id: sessionId })
   }
 
   function resetExecution() {
@@ -554,6 +557,7 @@ export function createVoiceMessageAdapter(options: VoiceMessageAdapterOptions) {
     audioInput,
     playbackEnded,
     observeAvatarTurn,
+    settleAvatarTurn,
     reset,
     invalidatePendingSequence,
     serviceNegotiated: () => snapshots.negotiated(),

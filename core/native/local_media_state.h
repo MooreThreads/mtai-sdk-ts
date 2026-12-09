@@ -18,6 +18,8 @@ class OutputResolver {
  public:
   explicit OutputResolver(Target target):target_(std::move(target)) {}
   std::optional<ResolvedFrame> accept(Record record,uint64_t received_ns);
+  void accept_audio(const AudioRange& audio);
+  void accept_picture(const Picture& picture);
   bool attached() const {return attached_ && !ended_;}
  private:
   Target target_;

@@ -1,6 +1,7 @@
 /** Portable capability only: no Electron, native addon, React, FD or pixel API. */
 export type AvatarStatus = 'loading' | 'ready' | 'failed'
 export type AvatarAttachment = {
+  localMediaVersion?: 2 | 3
   conversationSessionId: string,
   dh2dSessionId: string,
   /** SDK-local presentation selection, never added to the client/native wire. */
@@ -19,6 +20,7 @@ export type AvatarMediaEvent =
     type: 'frameApplied', generation: string, sequence: bigint,
     turnId?: string, audioActive: boolean,
   }
+  | { type: 'pictureApplied', generation: string, sequence: bigint }
   | { type: 'failed', generation: string, error: Error }
   | { type: 'contextRestored', generation: string }
 

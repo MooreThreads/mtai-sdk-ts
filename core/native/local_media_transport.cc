@@ -17,7 +17,8 @@ Descriptor::~Descriptor() { if(fd_>=0)::close(fd_); }
 Descriptor& Descriptor::operator=(Descriptor&& other) noexcept {
   if(this!=&other){if(fd_>=0)::close(fd_);fd_=other.release();}return *this;
 }
-Seqpacket::Seqpacket(Descriptor socket):socket_(std::move(socket)) {
+Seqpacket::Seqpacket(Descriptor socket, uint16_t version):socket_(std::move(socket)),version_(version) {
+  if(version != 2 && version != 3)throw ProtocolError("unsupported local media version");
   int type=0;socklen_t size=sizeof(type);
   if(getsockopt(socket_.get(),SOL_SOCKET,SO_TYPE,&type,&size))system_error("socket type");
   int domain=0;size=sizeof(domain);
@@ -65,7 +66,7 @@ ReceiveResult Seqpacket::receive() {
   if(count==0)throw ProtocolError("empty local media record");
   if(count!=length || message.msg_flags&(MSG_TRUNC|MSG_CTRUNC) || bad_ancillary)
     throw ProtocolError("truncated record or malformed ancillary data");
-  Record record=decode(bytes);
+  Record record=decode(bytes, version_);
   bool layout=std::holds_alternative<Layout>(record.payload);
   if(descriptors.size()!=(layout?1u:0u))throw ProtocolError("LAYOUT requires exactly one descriptor");
   Descriptor descriptor;
@@ -76,7 +77,7 @@ ReceiveResult Seqpacket::receive() {
 bool Seqpacket::send(const Record& record,int descriptor) {
   bool layout=std::holds_alternative<Layout>(record.payload);
   if(layout!=(descriptor>=0))throw ProtocolError("LAYOUT descriptor schema mismatch");
-  auto bytes=encode(record);iovec vector{bytes.data(),bytes.size()};msghdr message{};
+  auto bytes=encode(record, version_);iovec vector{bytes.data(),bytes.size()};msghdr message{};
   message.msg_iov=&vector;message.msg_iovlen=1;
   alignas(cmsghdr) std::array<unsigned char,CMSG_SPACE(sizeof(int))> control{};
   if(layout){message.msg_control=control.data();message.msg_controllen=control.size();auto* item=CMSG_FIRSTHDR(&message);

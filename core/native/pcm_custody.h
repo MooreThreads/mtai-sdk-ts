@@ -31,6 +31,7 @@ class PcmCustody {
   PcmCustody(const PcmCustody&)=delete;
   PcmCustody& operator=(const PcmCustody&)=delete;
   void submit(ResolvedFrame frame);
+  void submit(AudioRange audio);
   // Actual writable capacity and requested frames come from pw_buffer. Zero
   // requested means no suggestion. Returns bytes copied, never pads invented PCM.
   size_t process(uint8_t* destination,size_t capacity,uint64_t requested_frames) noexcept;
@@ -55,6 +56,7 @@ class PcmCustody {
     void append(Chain&) noexcept;
     Block* pop() noexcept;
   };
+  void append_pcm(PcmIdentity identity, std::vector<uint8_t> bytes);
   void complete(Block*,PcmDisposition) noexcept;
   void suspend();
   static void suspend_command(void*) noexcept;

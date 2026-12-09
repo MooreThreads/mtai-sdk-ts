@@ -1,11 +1,11 @@
 import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
-import { ABGR8888, type AttachmentKey, type Layout, type LocalMediaRecord, type MediaFrame } from '../voice/localMediaProtocol'
+import { ABGR8888, type AttachmentKey, type Layout, type LocalMediaRecord, type MediaFrame, type TimelineRecord } from '../voice/localMediaProtocol'
 import { validateLayoutPair } from '../voice/localMediaState'
 import type { ResolvedOutputState } from '../voice/localMediaState'
 
 export type TextureIdentity = Readonly<AttachmentKey & { allocation: bigint, sequence: bigint }>
 export type TexturePhase = Readonly<{ originNs: bigint, revision: bigint }>
-export type TextureMessage = Readonly<{ identity: TextureIdentity, rowOrigin: number }>
+export type TextureMessage = Readonly<{ identity: TextureIdentity, rowOrigin: number, samplePosition?: bigint }>
 export interface TextureImport { release(): void }
 /** Structural subset of Electron 40 sharedTexture. This module neither loads
  * Electron nor installs IPC. The host must authenticate submitted()'s sender. */
@@ -23,6 +23,8 @@ export interface SharedTextures {
 export interface TextureEvents {
   applied(frame: Readonly<{ identity: TextureIdentity, state: ResolvedOutputState }>): void
   reuse(record: Extract<LocalMediaRecord, { kind: 'reuseAck' }>): void
+  pictureApplied?(identity: TextureIdentity): void
+  pictureReleased?(record: Extract<TimelineRecord, { kind: 'pictureReleased' }>): void
   failed(error: Error): void
 }
 const same = (a: TextureIdentity, b: TextureIdentity) => a.sessionId === b.sessionId
@@ -36,7 +38,8 @@ const numeric = (value: bigint) => {
 }
 function signal() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done }); return { promise, resolve } }
 type Publication = {
-  identity: TextureIdentity, state: ResolvedOutputState, phase: TexturePhase,
+  identity: TextureIdentity,
+  media: { kind: 'paired', state: ResolvedOutputState, phase: TexturePhase } | { kind: 'picture', position: bigint },
   imported?: TextureImport, releaseFailure?: Error, sent: boolean, released: boolean, references: boolean,
   receipt?: bigint, applied: boolean, acked: boolean,
   transfer: ReturnType<typeof signal>, retirement: ReturnType<typeof signal>,
@@ -76,6 +79,15 @@ export class TextureOutput {
   }
 
   async publish(frame: MediaFrame, state: ResolvedOutputState, phase: TexturePhase): Promise<void> {
+    return this.transfer(frame, { kind: 'paired', state: Object.freeze({ ...state }), phase: Object.freeze({ ...phase }) })
+  }
+
+  publishPicture(picture: Extract<TimelineRecord, { kind: 'picture' }>): Promise<void> {
+    if (!this.events.pictureApplied || !this.events.pictureReleased) throw new Error('missing timeline picture owner')
+    return this.transfer(picture, { kind: 'picture', position: picture.samplePosition })
+  }
+
+  private async transfer(frame: Pick<MediaFrame, 'allocation' | 'sequence'>, media: Publication['media']) {
     if (!this.healthy || this.closing) throw new Error('texture output closed')
     const binding = this.bindings.get(frame.allocation)
     if (!binding || this.publications.has(frame.allocation) || frame.sequence !== this.lastSequence + 1n) {
@@ -83,7 +95,7 @@ export class TextureOutput {
     }
     const { layout, fd } = binding
     const identity = Object.freeze({ ...this.target, allocation: frame.allocation, sequence: frame.sequence })
-    const publication: Publication = { identity, state: Object.freeze({ ...state }), phase: Object.freeze({ ...phase }),
+    const publication: Publication = { identity, media,
       sent: false, released: false, references: false, applied: false, acked: false, transfer: signal(), retirement: signal() }
     this.publications.set(frame.allocation, publication); this.lastSequence = frame.sequence
     let failure: Error | undefined
@@ -105,7 +117,7 @@ export class TextureOutput {
       textureDiagnostic(this.diagnostics, 'import.end', identity, {}, this.monotonicNs)
       textureDiagnostic(this.diagnostics, 'transfer.begin', identity, {}, this.monotonicNs)
       await this.textures.sendSharedTexture({ frame: this.frame, importedSharedTexture: publication.imported },
-        Object.freeze({ identity, rowOrigin: layout.rowOrigin }))
+        Object.freeze({ identity, rowOrigin: layout.rowOrigin, ...(media.kind === 'picture' && { samplePosition: media.position }) }))
       textureDiagnostic(this.diagnostics, 'transfer.end', identity, {}, this.monotonicNs)
       publication.sent = true
     } catch (error) { failure = errorOf(error); this.fail(failure) }
@@ -130,6 +142,16 @@ export class TextureOutput {
       this.fail(new Error('unmatched or unhealthy texture submission')); return
     }
     publication.receipt = receiptNs; this.progress(publication)
+  }
+
+  retiredUnseen(identity: TextureIdentity): void {
+    if (!this.healthy || this.closing) return
+    const publication = this.publications.get(identity.allocation)
+    if (!publication || publication.media.kind !== 'picture' || !same(identity, publication.identity) || publication.receipt !== undefined) {
+      this.fail(new Error('unmatched picture retirement')); return
+    }
+    publication.receipt = 0n
+    this.progress(publication)
   }
 
   /** Fence first. Real import/reference retirement is still required; stopping
@@ -174,23 +196,37 @@ export class TextureOutput {
   private progress(publication: Publication) {
     if (!this.healthy || this.closing || this.publications.get(publication.identity.allocation) !== publication) return
     try {
-      // Transfer completions can race; output observations cannot overtake.
+      if (publication.media.kind === 'picture') {
+        if (!publication.sent || !publication.released || publication.receipt === undefined) return
+        if (!publication.applied && publication.receipt > 0n) {
+          publication.applied = true
+          this.events.pictureApplied!(publication.identity)
+        }
+        if (this.healthy && !this.closing && publication.references && !publication.acked) {
+          publication.acked = true
+          this.publications.delete(publication.identity.allocation)
+          this.events.pictureReleased!({ kind: 'pictureReleased', target: this.target, allocation: publication.identity.allocation,
+            sequence: publication.identity.sequence, submissionReceiptNs: publication.receipt })
+        }
+        return
+      }
+      // Transfer completions can race; paired output observations cannot overtake.
       while (this.healthy && !this.closing) {
         const next = [...this.publications.values()].find(item => item.identity.sequence === this.appliedSequence + 1n)
-        if (!next || !next.sent || !next.released || next.receipt === undefined) break
+        if (!next || next.media.kind !== 'paired' || !next.sent || !next.released || next.receipt === undefined) break
         next.applied = true; this.appliedSequence = next.identity.sequence
-        this.events.applied(Object.freeze({ identity: next.identity, state: next.state }))
+        this.events.applied(Object.freeze({ identity: next.identity, state: next.media.state }))
       }
       for (const owned of [...this.publications.values()]) {
         if (!this.healthy || this.closing) return
-        if (!owned.applied || !owned.references || owned.acked) continue
+        if (owned.media.kind !== 'paired' || !owned.applied || !owned.references || owned.acked) continue
         owned.acked = true
         // Free only this allocation. The other may still be retained by GPU.
         this.publications.delete(owned.identity.allocation)
         textureDiagnostic(this.diagnostics, 'reuse.send.begin', owned.identity, {}, this.monotonicNs)
         this.events.reuse({ kind: 'reuseAck', target: this.target, sequence: owned.identity.sequence,
           allocation: owned.identity.allocation, submissionReceiptNs: owned.receipt!,
-          phaseOriginNs: owned.phase.originNs, phaseRevision: owned.phase.revision,
+          phaseOriginNs: owned.media.phase.originNs, phaseRevision: owned.media.phase.revision,
           phaseEffectiveFrame: owned.identity.sequence })
         textureDiagnostic(this.diagnostics, 'reuse.send.end', owned.identity, {}, this.monotonicNs)
       }

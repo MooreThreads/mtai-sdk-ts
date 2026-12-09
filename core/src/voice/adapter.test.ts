@@ -1040,6 +1040,17 @@ describe('sleep with text waits for the avatar turn transition', () => {
     return frame.request_id as string
   }
 
+  test.each(['played', 'stopped', 'owner_lost'] as const)('device outcome %s settles only the matching sleep', reason => {
+    const sent: any[] = []
+    const adapter = createAdapter(frame => sent.push(frame))
+    armPendingSleep(adapter)
+    adapter.settleAvatarTurn('B0', 'played')
+    expect(sentStops(sent)).toEqual([])
+    adapter.settleAvatarTurn('A1', reason)
+    adapter.settleAvatarTurn('A1', 'played')
+    expect(sentStops(sent)).toHaveLength(reason === 'played' ? 1 : 0)
+  })
+
   test('stops once after the accepted turn is observed and then a different valid turn follows', () => {
     const sent: any[] = []
     const adapter = createAdapter(frame => sent.push(frame))

@@ -34,6 +34,7 @@ void AsyncPlayback::enqueue(Command command){
   commands_.push_back(std::move(command));changed_.notify_one();
 }
 void AsyncPlayback::submit(ResolvedFrame frame){enqueue(std::move(frame));}
+void AsyncPlayback::submit(AudioRange range){enqueue(std::move(range));}
 void AsyncPlayback::stop(Target target,std::string turn){enqueue(Stop{std::move(target),std::move(turn)});}
 void AsyncPlayback::end(){enqueue(End{});}
 void AsyncPlayback::close(){request_close(true);}
@@ -64,12 +65,19 @@ void AsyncPlayback::run() noexcept {
       }
       if(command)std::visit([&](auto& value){
         using T=std::decay_t<decltype(value)>;
-        if constexpr(std::is_same_v<T,ResolvedFrame>)output_.submit(std::move(value));
+        if constexpr(std::is_same_v<T,ResolvedFrame> || std::is_same_v<T,AudioRange>)output_.submit(std::move(value));
         else if constexpr(std::is_same_v<T,Stop>){output_.stop(value.target,value.turn);post(Stopped{});}
         else {output_.begin_end();draining=true;}
       },*command);
-      if(collect){auto completions=output_.collect();if(!completions.empty())post(std::move(completions));}
-      if(draining && output_.advance_drain()){draining=false;post(Drained{});}
+      if(collect){
+        auto completions=output_.collect();if(!completions.empty())post(std::move(completions));
+        if(auto position=output_.take_position())post(*position);
+      }
+      if (draining && output_.advance_drain()) {
+        draining = false;
+        if (auto final = output_.take_position()) post(*final);
+        post(Drained{});
+      }
     }
   }catch(...){
     std::lock_guard<std::mutex> lock(mutex_);
@@ -109,6 +117,7 @@ void AsyncPlayback::deliver() noexcept {
         using T=std::decay_t<decltype(value)>;
         if constexpr(std::is_same_v<T,Ready>){if(events_.ready)events_.ready();}
         else if constexpr(std::is_same_v<T,Drained>){if(events_.drained)events_.drained();}
+        else if constexpr(std::is_same_v<T,OutputPosition>){if(events_.position)events_.position(value);}
         else if constexpr(std::is_same_v<T,Stopped>){if(events_.stopped)events_.stopped();}
         else {if(events_.completed)events_.completed(std::move(value));}
       },*event);

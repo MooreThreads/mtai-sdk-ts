@@ -5,7 +5,12 @@ import type { AttachmentKey, Layout } from '../voice/localMediaProtocol'
 
 export interface ImportedVideo { getVideoFrame(): VideoFrame, release(): void }
 export interface FrameCover { submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void, checkReady?(): void }
-export interface ReceiverEvents { submitted(identity: TextureIdentity): void, failed(error: Error): void }
+export interface ReceiverEvents {
+  submitted(identity: TextureIdentity): void
+  retiredUnseen?(identity: TextureIdentity): void
+  failed(error: Error): void
+}
+type ReadyPicture = { imported: ImportedVideo, message: TextureMessage, position: bigint }
 const errorOf = (value: unknown) => value instanceof Error ? value : new Error(String(value))
 
 /** Electron delivers each transfer on the renderer loop. VideoFrame.close and
@@ -15,6 +20,8 @@ const errorOf = (value: unknown) => value instanceof Error ? value : new Error(S
 export class TextureReceiver {
   private readonly target: AttachmentKey
   private sequence = 0n
+  private ready = new Map<bigint, ReadyPicture>()
+  private displayedPosition = -1n
   private active = false
   private closed = false
   private healthy = true
@@ -26,7 +33,8 @@ export class TextureReceiver {
 
   constructor(target: AttachmentKey, layouts: readonly [Layout, Layout],
     private cover: FrameCover, private events: ReceiverEvents,
-    private diagnostics?: TextureDiagnosticObserver) {
+    private diagnostics?: TextureDiagnosticObserver, private readonly version: 2 | 3 = 2) {
+    if (version === 3 && !events.retiredUnseen) throw new Error('timeline requires picture retirement')
     validateLayoutPair(layouts[0], layouts[1])
     for (const layout of layouts) this.layouts.set(layout.allocation, layout)
     this.target = Object.freeze({ ...target })
@@ -37,6 +45,60 @@ export class TextureReceiver {
   }
 
   receive(imported: ImportedVideo, message: TextureMessage, bootstrap = false): void {
+    const id = message.identity
+    const layout = this.layouts.get(id.allocation)
+    if (this.closed || !this.healthy || id.sessionId !== this.target.sessionId || id.generation !== this.target.generation
+        || id.attachment !== this.target.attachment || !layout || message.rowOrigin !== layout.rowOrigin
+        || (bootstrap ? this.accepted.has(id.allocation) : this.accepted.size !== 2)
+        || id.sequence !== (bootstrap ? 0n : this.sequence + 1n)
+        || (!bootstrap && this.version === 3 && (typeof message.samplePosition !== 'bigint' || message.samplePosition < 0n || this.ready.has(id.allocation)))) {
+      const error = new Error('unmatched texture receive'); this.fail(error)
+      this.releaseUnseen(imported)
+      if (bootstrap) throw error
+      return
+    }
+    if (!bootstrap) this.sequence = id.sequence
+    if (!bootstrap && this.version === 3) {
+      this.ready.set(id.allocation, { imported, message, position: message.samplePosition! })
+      return
+    }
+    this.submit(imported, message, layout, bootstrap)
+  }
+
+  /** Called on a display refresh with the most recent usable output sample. */
+  refresh(outputSample: bigint): void {
+    if (this.closed || !this.healthy) return
+    let newest: ReadyPicture | undefined
+    for (const picture of this.ready.values()) {
+      if (picture.position > this.displayedPosition && picture.position <= outputSample &&
+          (!newest || picture.position >= newest.position)) newest = picture
+    }
+    const through = newest?.position ?? this.displayedPosition
+    for (const picture of this.ready.values()) {
+      if (picture === newest || picture.position > through) continue
+      this.ready.delete(picture.message.identity.allocation)
+      if (!this.releaseUnseen(picture.imported, picture.message.identity)) return
+    }
+    if (!newest || this.closed || !this.healthy) return
+    const { imported, message, position } = newest
+    this.ready.delete(message.identity.allocation)
+    this.displayedPosition = position
+    this.submit(imported, message, this.layouts.get(message.identity.allocation)!, false)
+  }
+
+  private releaseUnseen(imported: ImportedVideo, identity?: TextureIdentity): boolean {
+    try { imported.release() }
+    catch (caught) {
+      const error = errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error); return false
+    }
+    if (identity && !this.closed && this.healthy) {
+      try { this.events.retiredUnseen!(identity) }
+      catch (caught) { this.fail(errorOf(caught)); return false }
+    }
+    return true
+  }
+
+  private submit(imported: ImportedVideo, message: TextureMessage, layout: Layout, bootstrap: boolean): void {
     if (this.uncertain.length) {
       const error = this.uncertain[0].error
       try { imported.release() } catch (caught) { this.uncertain.push({ imported, error: errorOf(caught) }) }
@@ -47,11 +109,6 @@ export class TextureReceiver {
     let frame: VideoFrame | undefined, error: Error | undefined
     try {
       const id = message.identity
-      const layout = this.layouts.get(id.allocation)
-      if (this.closed || !this.healthy || id.sessionId !== this.target.sessionId || id.generation !== this.target.generation
-        || id.attachment !== this.target.attachment || !layout
-        || (bootstrap ? this.accepted.has(id.allocation) : this.accepted.size !== 2)
-        || id.sequence !== (bootstrap ? 0n : this.sequence + 1n) || message.rowOrigin !== layout.rowOrigin) throw new Error('unmatched texture receive')
       if (!bootstrap) textureDiagnostic(this.diagnostics, 'receiver.validated', id)
       if (bootstrap) this.cover.checkReady?.()
       frame = imported.getVideoFrame()
@@ -65,7 +122,6 @@ export class TextureReceiver {
     catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error) }
     if (bootstrap && !error && this.healthy && !this.closed) this.accepted.add(message.identity.allocation)
     if (!bootstrap && !error && this.healthy && !this.closed) {
-      this.sequence = message.identity.sequence
       textureDiagnostic(this.diagnostics, 'submission.healthy', message.identity)
       try { this.events.submitted(Object.freeze({ ...message.identity })) }
       catch (caught) { error = errorOf(caught); this.fail(error) }
@@ -84,6 +140,8 @@ export class TextureReceiver {
     let resolve!: () => void, reject!: (error: Error) => void
     const promise = new Promise<void>((a, b) => { resolve = a; reject = b })
     this.pendingClose = { promise, resolve, reject }
+    for (const { imported } of this.ready.values()) this.releaseUnseen(imported)
+    this.ready.clear()
     if (!this.active) {
       if (this.uncertain.length) reject(this.uncertain[0].error)
       else resolve()

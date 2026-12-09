@@ -1,3 +1,4 @@
+import { TimelineWorkerHost } from './timelineWorkerHost'
 import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import type { AvatarAttachment, AvatarMediaEvent } from '../voice/avatarMediaHost'
 import { decodeLocalMedia, encodeLocalMedia, type AttachmentKey, type Layout } from '../voice/localMediaProtocol'
@@ -6,30 +7,38 @@ import { TextureOutput, type SharedTextures, type TextureIdentity } from './main
 
 export interface AllocationLease { readonly fd: number, close(): void }
 export interface NativeConnection {
+  finish?(): Promise<'sent' | 'peerGone'>
+  offerAllocation?(token: string, allocation: bigint): void
   retainAllocation(allocation: bigint): AllocationLease
   acceptLayout(allocation: bigint): void
   sendControl(wire: Uint8Array): void
   close(): Promise<void>
 }
-export type ConnectionEvent = { type: 'layout', wire: Uint8Array, fd: number }
-  | { type: 'attached' | 'eos' }
+export type ConnectionEvent = { type: 'layout', wire: Uint8Array, fd?: number }
+  | { type: 'attached' | 'eos' | 'peerEnded' }
+  | { type: 'audio' | 'picture', wire: Uint8Array }
   | { type: 'eligible', frame: Uint8Array, state: Uint8Array, originNs: bigint, revision: bigint }
   | { type: 'failed', message: string }
 export interface NativePlayback {
+  submitAudio?(wire: Uint8Array): void
   submitEligible(frame: Uint8Array, state: Uint8Array): void
   stop(session: string, generation: string, attachment: string, turn: string): Promise<void>
   end(): void
   close(): Promise<void>
 }
 export interface AvatarNative {
-  createConnection(path: string, attach: Uint8Array, callback: (event: ConnectionEvent) => void): NativeConnection
-  createPlayback(layouts: readonly [Uint8Array, Uint8Array], callback: (event: { type: string, message?: string }) => void): NativePlayback
+  readonly localMediaVersion?: 2 | 3
+  claimAllocation?(token: string, allocation: bigint): AllocationLease
+  createConnection(path: string, attach: Uint8Array, callback: (event: ConnectionEvent) => void, version?: 2 | 3): NativeConnection
+  createPlayback(layouts: readonly [Uint8Array, Uint8Array], callback: (event: { type: string, message?: string,
+    samplePosition?: bigint, observedNs?: bigint, valid?: boolean }) => void, version?: 2 | 3): NativePlayback
   monotonicNs(): bigint
 }
 export interface TextureDestination {
   readonly frame: unknown
   /** Establish the actual receiver/context before the import acceptance probe. */
-  prepare(target: AttachmentKey, layouts: readonly [Layout, Layout]): Promise<void>
+  prepare(target: AttachmentKey, layouts: readonly [Layout, Layout], version?: 2 | 3): Promise<void>
+  outputPosition?(target: AttachmentKey, samplePosition: bigint, valid: boolean): void
   accepted(target: AttachmentKey, allocation: bigint): Promise<void>
   retire(target: AttachmentKey): Promise<void>
 }
@@ -45,6 +54,7 @@ function deferred() {
  * Native connection is the sole resolver/B clock. No rendering or device time
  * is inferred from STATE, EOS, PCM completion, or reference release alone. */
 export class AttachmentRuntime {
+  private readonly version: 2 | 3
   private target: AttachmentKey
   private connection?: NativeConnection
   private playback?: NativePlayback
@@ -62,14 +72,32 @@ export class AttachmentRuntime {
 
   constructor(readonly attachment: AvatarAttachment, private socketPath: string,
     private native: AvatarNative, private textures: SharedTextures, private destination: TextureDestination,
-    private emit: (event: AvatarMediaEvent) => void, private diagnostics?: TextureDiagnosticObserver) {
+    private emit: (event: AvatarMediaEvent) => void, private diagnostics?: TextureDiagnosticObserver,
+    private nativeAddonPath?: string, private onEnd?: () => void) {
+    this.version = attachment.localMediaVersion ?? 2
+    if (this.version === 3 && native.localMediaVersion !== 3) throw new Error('native timeline playback unavailable')
     this.target = Object.freeze({ sessionId: attachment.dh2dSessionId, generation: attachment.generation, attachment: attachment.attachment })
   }
 
   attach(): Promise<void> {
     if (this.connection || this.closing) return Promise.reject(new Error('attachment already started or retired'))
     try {
-      this.connection = this.native.createConnection(this.socketPath, buffer(encodeLocalMedia({ kind: 'attach', target: this.target })), event => this.receive(event))
+      if (this.version === 3) {
+        if (!this.nativeAddonPath || !this.native.claimAllocation || !this.destination.outputPosition)
+          throw new Error('timeline audio worker unavailable')
+        this.connection = new TimelineWorkerHost(this.socketPath, this.nativeAddonPath, this.target,
+          this.native.claimAllocation, event => {
+            if (this.closing) return
+            try {
+              if (event.type === 'position') this.destination.outputPosition!(this.target, event.samplePosition, event.valid)
+              else if (event.type === 'ended') this.onEnd?.()
+              else this.receive(event)
+            } catch (error) { this.fail(errorOf(error)) }
+          })
+      } else {
+        const request = encodeLocalMedia({ kind: 'attach', target: this.target })
+        this.connection = this.native.createConnection(this.socketPath, buffer(request), event => this.receive(event), 2)
+      }
     } catch (error) { this.fail(errorOf(error)) }
     return this.ready.promise
   }
@@ -81,8 +109,11 @@ export class AttachmentRuntime {
       this.texture.submitted(identity, ok, receiptNs)
     }
   }
+  retiredUnseen(identity: TextureIdentity): void {
+    if (!this.closing) this.texture?.retiredUnseen(identity)
+  }
   async stop(turn?: string): Promise<void> {
-    if (this.closing) return
+    if (this.closing || this.version === 3) return
     // Missing identity is normalized/captured by the portable conversation.
     // Never turn a scoped stop into an attachment-global flush.
     if (!turn) return
@@ -110,7 +141,7 @@ export class AttachmentRuntime {
     try {
       switch (event.type) {
         case 'layout': {
-          const layout = decodeLocalMedia(event.wire)
+          const layout = this.version === 3 ? decodeLocalMedia(event.wire, 3) : decodeLocalMedia(event.wire)
           if (layout.kind !== 'layout' || this.allocations.has(layout.allocation) || this.allocations.size === 2) throw new Error('duplicate or extra layout')
           const lease = this.connection!.retainAllocation(layout.allocation)
           this.allocations.set(layout.allocation, { layout, wire: buffer(event.wire), lease })
@@ -123,6 +154,13 @@ export class AttachmentRuntime {
           break
         }
         case 'attached': this.ready.resolve(); break
+        case 'audio': throw new Error('unexpected window audio dispatch')
+        case 'picture': {
+          const picture = decodeLocalMedia(event.wire, 3)
+          if (this.version !== 3 || picture.kind !== 'picture' || !this.texture) throw new Error('timeline picture before preparation')
+          void this.texture.publishPicture(picture).catch(error => this.fail(errorOf(error)))
+          break
+        }
         case 'eligible': {
           const frame = decodeLocalMedia(event.frame), state = decodeLocalMedia(event.state)
           if (frame.kind !== 'frame' || state.kind !== 'state' || state.effectiveFrame !== frame.sequence || !this.texture || !this.playback) throw new Error('eligible output without prepared attachment')
@@ -156,15 +194,19 @@ export class AttachmentRuntime {
     // Observe cancellation/failure now; preparation still reports the original
     // factory error, and successful construction joins audio acceptance below.
     void audio.promise.catch(() => {})
-    this.playback = this.native.createPlayback([buffer(pair[0].wire), buffer(pair[1].wire)], event => {
+    if (this.version === 3) {
+      // The worker publishes its two layouts only after actual device acceptance.
+      audio.resolve()
+    } else this.playback = this.native.createPlayback([buffer(pair[0].wire), buffer(pair[1].wire)], event => {
+      if (this.closing) return
       if (event.type === 'audioReady') audio.resolve()
       if (event.type === 'failed') { const error = new Error(event.message ?? 'avatar audio failed'); audio.reject(error); this.fail(error) }
-    })
+    }, this.version)
     // Install both waits before awaiting either, avoiding an unhandled audio
     // failure while the receiver's actual graphics preparation is in progress.
     await Promise.all([audio.promise, Promise.resolve().then(() => {
       if (this.closing) throw new Error('attachment retired')
-      return this.destination.prepare(this.target, layouts)
+      return this.destination.prepare(this.target, layouts, this.version)
     })])
     if (this.closing) return
     // An import-only bootstrap validates the real exported allocation/receiver
@@ -175,6 +217,8 @@ export class AttachmentRuntime {
     ], this.destination.frame, this.textures, {
       applied: value => { if (!this.closing) this.emit({ type: 'frameApplied', generation: this.target.generation, sequence: value.identity.sequence,
         turnId: value.state.turnId ?? undefined, audioActive: value.state.audioActive }) },
+      pictureApplied: identity => this.emit({ type: 'pictureApplied', generation: this.target.generation, sequence: identity.sequence }),
+      pictureReleased: record => this.connection!.sendControl(buffer(encodeLocalMedia(record, 3))),
       reuse: record => this.connection!.sendControl(buffer(encodeLocalMedia(record))),
       failed: error => this.fail(error),
     }, this.diagnostics, () => this.native.monotonicNs())

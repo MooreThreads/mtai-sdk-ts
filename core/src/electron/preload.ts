@@ -10,8 +10,8 @@ import { WebGLCover } from './webglCover'
 /** SDK-owned channels, not an unrestricted page-to-native API. */
 export const avatarChannels = Object.freeze({ bridgeChallenge: 'mtai:avatar:bridge-challenge', bridgeReady: 'mtai:avatar:bridge-ready', prepare: 'mtai:avatar:prepare', retire: 'mtai:avatar:retire',
   prepared: 'mtai:avatar:prepared', disposed: 'mtai:avatar:disposed', accepted: 'mtai:avatar:accepted', retired: 'mtai:avatar:retired', submitted: 'mtai:avatar:submitted', failed: 'mtai:avatar:failed',
-  contextRestored: 'mtai:avatar:context-restored' })
-export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout] }
+  unseen: 'mtai:avatar:unseen', position: 'mtai:avatar:position', contextRestored: 'mtai:avatar:context-restored' })
+export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout], version?: 2 | 3 }
 export interface PreloadPorts {
   diagnostics?: TextureDiagnosticObserver
   ipc: { on(channel: string, listener: (event: unknown, payload: any) => void): void,
@@ -61,7 +61,7 @@ function installWindowBridge() {
   }
   ipcRenderer.on('mtai:avatar:event', (_event: unknown, value: AvatarMediaEvent & { message?: string }) => {
     if (value.generation !== generation) return
-    if (value.type === 'frameApplied' && canvas && (avatarId === undefined || avatarId === attachmentAvatar)) canvas.style.visibility = 'visible'
+    if ((value.type === 'frameApplied' || value.type === 'pictureApplied') && canvas && (avatarId === undefined || avatarId === attachmentAvatar)) canvas.style.visibility = 'visible'
     const event: AvatarMediaEvent = value.type === 'failed' ? { ...value, error: new Error(value.message ?? 'avatar media failed') } : value
     for (const listener of [...listeners]) notifySubscriber(listener, event)
   })
@@ -86,6 +86,16 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   let cover = makeCover()
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
+  let refreshId: number | undefined, samplePosition: bigint | undefined
+  const refresh = () => {
+    refreshId = undefined
+    if (!receiver || disposed || retirement) return
+    if (samplePosition !== undefined) receiver.refresh(samplePosition)
+    refreshId = requestAnimationFrame(refresh)
+  }
+  const position = (_event: unknown, value: { target: AttachmentKey, samplePosition: bigint, valid: boolean }) => {
+    if (prepared?.version === 3 && same(value.target, prepared.target)) samplePosition = value.valid ? value.samplePosition : undefined
+  }
   let graphicsTarget: AttachmentKey | undefined
   let contextLost = false
   let retirement: Promise<void> | undefined
@@ -119,11 +129,15 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     catch (error) { graphicsFailure = error instanceof Error ? error : new Error(String(error)); fail(graphicsFailure); return }
     receiver = new TextureReceiver(value.target, value.layouts, cover, {
       submitted: identity => ports.ipc.send(avatarChannels.submitted, { identity, ok: true }), failed: fail,
-    }, diagnostics)
+      retiredUnseen: identity => ports.ipc.send(avatarChannels.unseen, { identity }),
+    }, diagnostics, value.version)
+    if (value.version === 3) refreshId = requestAnimationFrame(refresh)
     ports.ipc.send(avatarChannels.prepared, { target: value.target })
   }
   const closeReceiver = () => {
     if (retirement) return retirement
+    if (refreshId !== undefined) cancelAnimationFrame(refreshId)
+    refreshId = undefined; samplePosition = undefined
     const owned = receiver
     retirement = Promise.resolve().then(async () => {
       await owned?.close()
@@ -135,6 +149,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     if (!prepared || !same(target, prepared.target)) { ports.ipc.send(avatarChannels.retired, { target }); return }
     void closeReceiver().then(() => ports.ipc.send(avatarChannels.retired, { target })).catch(error => fail(error, true))
   }
+  ports.ipc.on(avatarChannels.position, position)
   ports.ipc.on(avatarChannels.prepare, prepare); ports.ipc.on(avatarChannels.retire, retire)
   ports.sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, message) => {
     if (message.identity.sequence !== 0n) textureDiagnostic(diagnostics, 'receiver.entry', message.identity)
@@ -161,6 +176,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
       disposed = true
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
+      ports.ipc.removeListener(avatarChannels.position, position)
       ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
       await closeReceiver(); cover.dispose()
     },

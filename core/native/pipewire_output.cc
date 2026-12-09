@@ -86,7 +86,7 @@ void PipewireOutput::event(void* data,uint64_t) noexcept {
   auto& self=*static_cast<PipewireOutput*>(data);self.signal();self.notify_(self.notify_data_);
 }
 void PipewireOutput::state(void* data,pw_stream_state,pw_stream_state value,const char*) noexcept {
-  auto& self=*static_cast<PipewireOutput*>(data);self.state_=value;
+  auto& self=*static_cast<PipewireOutput*>(data);self.state_=value;self.streaming_=(value==PW_STREAM_STATE_STREAMING);
   if(value==PW_STREAM_STATE_ERROR || (value==PW_STREAM_STATE_UNCONNECTED && self.connected_))self.failure(-EIO);
   self.signal();
 }
@@ -120,6 +120,17 @@ void PipewireOutput::removed(void* data,pw_buffer* buffer) noexcept {
 }
 void PipewireOutput::processing(void* data) noexcept {static_cast<PipewireOutput*>(data)->process();}
 void PipewireOutput::process() noexcept {
+  if (pull_drain_started_) return;
+  pw_time timing{};
+  bool timed = false;
+  if (!spans_.empty()) {
+    timed = pw_stream_get_time_n(stream_, &timing, sizeof(timing)) >= 0 && timing.now > 0 &&
+            timing.rate.num && timing.rate.denom && timing.delay >= 0 && streaming_.load();
+    timespec stamp{};
+    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    const uint64_t now = uint64_t(stamp.tv_sec) * 1000000000 + stamp.tv_nsec;
+    observe_position(timing, now, timed);
+  }
   auto* buffer=pw_stream_dequeue_buffer(stream_);if(!buffer)return;
   auto* info=static_cast<BufferInfo*>(buffer->user_data);
   const size_t output_stride=size_t(output_channels_)*2;
@@ -139,6 +150,15 @@ void PipewireOutput::process() noexcept {
     } else {
       bytes=custody_->process(static_cast<uint8_t*>(plane.data),plane.maxsize,buffer->requested);
     }
+    // The adapter can still be consuming the last short buffer after handoff.
+    // Drain at the first subsequent demand with no remaining timeline samples.
+    if (bytes == 0 && drain_on_pull_.load(std::memory_order_acquire)) {
+      pull_drain_started_ = true;
+      const int status = pw_stream_flush(stream_, true);
+      if (status < 0) { error_ = status; completed(this); }
+      return;
+    }
+    plane.chunk->flags = SPA_CHUNK_FLAG_NONE;
     plane.chunk->offset=0;plane.chunk->stride=uint32_t(output_stride);plane.chunk->size=uint32_t(bytes);
   }
   else {
@@ -148,10 +168,86 @@ void PipewireOutput::process() noexcept {
     error_=-EINVAL;completed(this);
   }
   buffer->size=bytes/output_stride;
-  int status=pw_stream_queue_buffer(stream_,buffer);if(status<0){error_=status;completed(this);}
+  const uint64_t count = buffer->size;
+  int status=pw_stream_queue_buffer(stream_,buffer);
+  if(status<0){error_=status;completed(this);return;}
+  if (!spans_.empty() && count) {
+    auto span = timed ? output_span(timing, layout_.sample_rate, handed_samples_, count) : std::nullopt;
+    handed_samples_ += count;
+    if (span) {
+      // Every descriptor represents at least one admitted sample. reserve_spans
+      // has provided enough storage before these samples can reach this loop.
+      spans_[(first_span_ + span_count_) % spans_.size()] = *span;
+      ++span_count_;
+    }
+  }
 }
-void PipewireOutput::drained(void* data) noexcept {auto& self=*static_cast<PipewireOutput*>(data);self.drained_=true;self.signal();self.notify_(self.notify_data_);}
+void PipewireOutput::drained(void* data) noexcept {
+  auto& self = *static_cast<PipewireOutput*>(data);
+  timespec stamp{};
+  if (self.pull_drain_started_ && clock_gettime(CLOCK_MONOTONIC, &stamp) == 0)
+    self.drain_observed_ns_ = uint64_t(stamp.tv_sec) * 1000000000 + stamp.tv_nsec;
+  self.drained_ = true;
+  self.signal();
+  self.notify_(self.notify_data_);
+}
 void PipewireOutput::submit(ResolvedFrame frame){if(!opened_ || ended_ || closed_)throw ProtocolError("output not accepting PCM");check();custody_->submit(std::move(frame));}
+void PipewireOutput::reserve_spans(uint64_t end) {
+  uint64_t played = 0;
+  struct Snapshot {PipewireOutput* self; uint64_t* played;} snapshot{this, &played};
+  barrier([](void* data) noexcept {
+    auto& snapshot = *static_cast<Snapshot*>(data);
+    *snapshot.played = snapshot.self->position_.sample_position;
+  }, &snapshot);
+  if (end < played) throw ProtocolError("audio ends before output position");
+  const auto needed = end - played;
+  if (needed <= spans_.size()) return;
+  std::vector<OutputSpan> replacement(needed);
+  struct Resize {PipewireOutput* self; std::vector<OutputSpan>& storage;} resize{this, replacement};
+  barrier([](void* data) noexcept {
+    auto& change = *static_cast<Resize*>(data);
+    auto& self = *change.self;
+    for (size_t i=0; i<self.span_count_; ++i)
+      change.storage[i] = self.spans_[(self.first_span_+i)%self.spans_.size()];
+    self.spans_.swap(change.storage);
+    self.first_span_ = 0;
+  }, &resize);
+}
+void PipewireOutput::observe_position(const pw_time&, uint64_t now, bool usable) noexcept {
+  uint64_t played = position_.sample_position;
+  if (usable) {
+    while (span_count_) {
+      const auto& span = spans_[first_span_];
+      if (now < span.presentation_ns) break;
+      played = std::max(played, span.played_at(now));
+      if (played < span.sample_start + span.sample_count) break;
+      first_span_ = (first_span_+1) % spans_.size();
+      --span_count_;
+    }
+  }
+  if (played != position_.sample_position || usable != position_.valid) {
+    position_ = {played, now, usable};
+    if (!position_changed_) { position_changed_ = true; completed(this); }
+  }
+}
+std::optional<OutputPosition> PipewireOutput::take_position() {
+  if (!timeline_audio_submitted_) return {};
+  struct Snapshot {PipewireOutput* self; std::optional<OutputPosition> value;} snapshot{this, {}};
+  barrier([](void* data) noexcept {
+    auto& snapshot = *static_cast<Snapshot*>(data);
+    if (snapshot.self->position_changed_) snapshot.value = snapshot.self->position_;
+    snapshot.self->position_changed_ = false;
+  }, &snapshot);
+  return snapshot.value;
+}
+void PipewireOutput::submit(AudioRange audio) {
+  if (!opened_ || ended_ || closed_) throw ProtocolError("output not accepting PCM");
+  check();
+  if (!audio.sample_count || audio.sample_count>UINT64_MAX-audio.sample_start) throw ProtocolError("invalid audio range");
+  reserve_spans(audio.sample_start+audio.sample_count);
+  custody_->submit(std::move(audio));
+  timeline_audio_submitted_ = true;
+}
 std::vector<PcmCompletion> PipewireOutput::collect(){check();return custody_?custody_->collect():std::vector<PcmCompletion>{};}
 void PipewireOutput::wait_paused(){while(true){check();if(state_==PW_STREAM_STATE_PAUSED)return;pw_thread_loop_wait(loop_);}}
 void PipewireOutput::stop(const Target& target,const std::string& turn){
@@ -170,10 +266,26 @@ void PipewireOutput::stop(const Target& target,const std::string& turn){
 void PipewireOutput::begin_end(){
   if(!opened_ || closed_ || ended_)throw ProtocolError("invalid output EOS");
   check();ended_=true;custody_->end();
+  if (timeline_audio_submitted_) {
+    barrier([](void* data) noexcept {
+      static_cast<PipewireOutput*>(data)->drain_on_pull_.store(true, std::memory_order_release);
+    }, this);
+  }
 }
 bool PipewireOutput::advance_drain(){
   if(!ended_ || closed_)throw ProtocolError("drain without output EOS");
   check();
+  if (timeline_audio_submitted_) {
+    Lock lock(loop_);
+    check();
+    if (!drain_observed_ns_) return false;
+    barrier([](void* data) noexcept {
+      auto& self = *static_cast<PipewireOutput*>(data);
+      self.position_ = {self.handed_samples_, self.drain_observed_ns_, true};
+      self.position_changed_ = true;
+    }, this);
+    return true;
+  }
   if(!custody_->handoff_complete())return false;
   Lock lock(loop_);check();
   if(!drain_started_){

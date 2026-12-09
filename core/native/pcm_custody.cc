@@ -37,14 +37,20 @@ void PcmCustody::collect_command(void* data) noexcept {
 }
 void PcmCustody::suspend() {if(!suspended_)barrier_(suspend_command,this);}
 void PcmCustody::submit(ResolvedFrame frame) {
-  if(closed_ || ended_)throw ProtocolError("PCM admission after terminal fence");
-  if(!(frame.target==target_))throw ProtocolError("PCM generation mismatch");
-  if(frame.frame.sample_count>std::numeric_limits<uint64_t>::max()/frame_bytes_
-      || frame.frame.sample_count*frame_bytes_!=frame.frame.pcm.size())throw ProtocolError("PCM count mismatch");
-  auto& scope=scopes_[frame.state.turn];
-  auto block=std::make_unique<Block>(Block{PcmIdentity{target_,frame.frame.sequence,frame.frame.sample_start,
-    frame.frame.sample_count,frame.state.turn},std::move(frame.frame.pcm),&scope});
-  if(frame.state.turn && cancelled_.count(*frame.state.turn)) {
+  if (!(frame.target == target_)) throw ProtocolError("PCM generation mismatch");
+  append_pcm({target_, frame.frame.sequence, frame.frame.sample_start, frame.frame.sample_count, frame.state.turn},
+             std::move(frame.frame.pcm));
+}
+void PcmCustody::submit(AudioRange audio) {
+  append_pcm({target_, 0, audio.sample_start, audio.sample_count, std::nullopt}, std::move(audio.pcm));
+}
+void PcmCustody::append_pcm(PcmIdentity identity, std::vector<uint8_t> bytes) {
+  if (closed_ || ended_) throw ProtocolError("PCM admission after terminal fence");
+  if (identity.sample_count > std::numeric_limits<uint64_t>::max() / frame_bytes_ ||
+      identity.sample_count * frame_bytes_ != bytes.size()) throw ProtocolError("PCM count mismatch");
+  auto& scope = scopes_[identity.turn];
+  auto block = std::make_unique<Block>(Block{std::move(identity), std::move(bytes), &scope});
+  if (block->identity.turn && cancelled_.count(*block->identity.turn)) {
     block->disposition=PcmDisposition::cancelled;retired_.append(block.release());notify_(notify_data_);return;
   }
   if(block->bytes.empty()){retired_.append(block.release());notify_(notify_data_);return;}

@@ -44,12 +44,17 @@ struct Detach { uint64_t last_sequence; std::string reason; };
 struct Failure { uint32_t code; std::string message; };
 struct Cancel { uint64_t request, through_sequence; std::optional<std::string> turn; };
 struct Retired { uint64_t request, through_sequence; };
-// Variant order is the fixed v2 kind identifier minus one.
+struct AudioRange { uint64_t sample_start, sample_count; std::vector<uint8_t> pcm; };
+struct Picture { uint64_t sequence, allocation, sample_position; };
+struct OutputPosition { uint64_t sample_position, observed_ns; bool valid; };
+// An unseen picture has no submission receipt. Release always joins real references.
+struct PictureReleased { uint64_t sequence, allocation, submission_receipt_ns; };
+// Variant order is the wire kind identifier minus one.
 using Payload = std::variant<Attach, Layout, Ready, Attached, OutputState, Frame,
-                             ReuseAck, Eos, Detach, Failure, Cancel, Retired>;
+                             ReuseAck, Eos, Detach, Failure, Cancel, Retired, AudioRange, Picture, OutputPosition, PictureReleased>;
 struct Record { Target target; Payload payload; };
-std::vector<uint8_t> encode(const Record& record);
-Record decode(const std::vector<uint8_t>& bytes);
+std::vector<uint8_t> encode(const Record& record, uint16_t version=2);
+Record decode(const std::vector<uint8_t>& bytes, uint16_t version=2);
 uint16_t kind(const Record& record);
 }  // namespace mtai::avatar
 #endif

@@ -25,12 +25,14 @@ struct ReceiveResult {
 // media inventory or scheduling policy. descriptor() feeds later uv_poll.
 class Seqpacket {
  public:
-  explicit Seqpacket(Descriptor socket);
+  explicit Seqpacket(Descriptor socket, uint16_t version=2);
   int descriptor() const { return socket_.get(); }
   ReceiveResult receive();
   bool send(const Record& record,int descriptor=-1); // false -> writable readiness
   void close();
- private:Descriptor socket_;
+ private:
+  Descriptor socket_;
+  uint16_t version_;
 };
 }  // namespace mtai::avatar
 #endif

@@ -1,6 +1,7 @@
 #ifndef MTAI_PIPEWIRE_OUTPUT_H
 #define MTAI_PIPEWIRE_OUTPUT_H
 #include "pcm_custody.h"
+#include "output_position.h"
 #include <pipewire/pipewire.h>
 #include <atomic>
 #include <memory>
@@ -18,8 +19,10 @@ class PipewireOutput {
   PipewireOutput(const PipewireOutput&)=delete;
   PipewireOutput& operator=(const PipewireOutput&)=delete;
   void open(); // actual format/buffers/usable state acceptance
+  void submit(AudioRange audio);
   void submit(ResolvedFrame frame); // already B-eligible, never reschedules
   std::vector<PcmCompletion> collect();
+  std::optional<OutputPosition> take_position();
   void stop(const Target& target,const std::string& turn);
   void begin_end(); // nonblocking whole-attachment admission fence
   bool advance_drain(); // notification-driven: true only after actual drained
@@ -36,6 +39,14 @@ class PipewireOutput {
   void wait_paused();
   void process() noexcept;
   void accept_buffer(pw_buffer*);
+  void reserve_spans(uint64_t end);
+  void observe_position(const pw_time& timing, uint64_t now, bool usable) noexcept;
+  std::vector<OutputSpan> spans_; // storage allocated off the data loop
+  size_t first_span_ = 0, span_count_ = 0;
+  uint64_t handed_samples_ = 0;
+  OutputPosition position_{};
+  bool position_changed_ = false;
+  std::atomic<bool> streaming_{false};
   static int invoked(spa_loop*,bool,uint32_t,const void*,size_t,void*) noexcept;
   static void completed(void*) noexcept;
   static void event(void*,uint64_t) noexcept;
@@ -54,6 +65,10 @@ class PipewireOutput {
   pw_stream_state state_=PW_STREAM_STATE_UNCONNECTED;
   size_t usable_buffers_=0;
   bool started_=false,connected_=false,format_ready_=false,opened_=false,ended_=false,drain_started_=false,drained_=false,closed_=false;
+  uint64_t drain_observed_ns_ = 0; // PipeWire mainloop, protected by its lock
+  bool timeline_audio_submitted_ = false;
+  std::atomic<bool> drain_on_pull_{false};
+  std::atomic<bool> pull_drain_started_{false}; // flush requested by the processing loop
   std::atomic<int> error_{0};
   std::atomic<bool> cancelled_{false};
   std::mutex loop_lifetime_; // publication/destruction vs external cancel wake

@@ -176,4 +176,67 @@ void eos_with_backpressured_controls() {
   uv_run(&loop,UV_RUN_DEFAULT);assert(eligible==2 && eos==1 && failed==0 && closed==1);
   connection.reset();assert(uv_loop_close(&loop)==0);controlled_clock=false;
 }
-int main(){catch_up_after_late_frames();cycle(false,false,false);cycle(true,false,false);cycle(false,true,false);cycle(false,false,true);write_readiness();failure_while_waiting();eos_with_backpressured_controls();std::cout<<"libuv ownership/eligibility/acceptance/EOF/reentrant close/write readiness/terminal controls passed\n";}
+enum class FinishCase { live, early_close, orderly_eof };
+void finish_timeline(FinishCase mode) {
+  uv_loop_t loop;
+  assert(uv_loop_init(&loop) == 0);
+  int sockets[2], small = 4096;
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
+  assert(setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  Seqpacket producer{Descriptor(sockets[0]), 3};
+  Descriptor fd(memfd_create("finish-timeline", MFD_CLOEXEC));
+  assert(ftruncate(fd.get(), 64) == 0);
+  bool eos = false, closed = false, peer_ended = false;
+  ConnectionEvents events;
+  events.layout = [](Layout, Descriptor){};
+  events.audio = [](AudioRange range){ assert(range.sample_count == 3); };
+  events.eos = [&]{ eos = true; };
+  events.peer_ended = [&]{ peer_ended = true; };
+  events.closed = [&]{ closed = true; };
+  events.failure = [](std::string){ assert(false); };
+  auto connection = LocalConnection::open(&loop, Descriptor(sockets[1]), target, std::move(events), 3);
+  assert(producer.receive().value);
+  for (auto allocation : {7, 8}) assert(producer.send({target, layout(allocation)}, fd.get()));
+  uv_run(&loop, UV_RUN_NOWAIT);
+  for (auto allocation : {7, 8}) {
+    connection->accept_layout(allocation);
+    assert(producer.receive().value);
+  }
+  assert(producer.send({target, Attached{7}}));
+  assert(producer.send({target, AudioRange{0, 3, {1, 2, 3, 4, 5, 6}}}));
+  assert(producer.send({target, Eos{0, 3}}));
+  uv_run(&loop, UV_RUN_NOWAIT);
+  assert(eos);
+  for (unsigned i = 0; i < 64; ++i) connection->send_control({target, OutputPosition{0, i+1, false}});
+  connection->send_control({target, OutputPosition{3, 65, true}});
+  connection->finish();
+  assert(!closed);
+  if (mode == FinishCase::early_close) connection->close();
+  if (mode == FinishCase::orderly_eof) {
+    // Read queued packets first so the peer produces an orderly shutdown.
+    while (producer.receive().status == ReceiveResult::Status::record) {}
+    producer.close();
+  }
+  if (mode == FinishCase::live) {
+    unsigned observed = 0;
+    while (observed != 65) {
+      auto received = producer.receive();
+      if (received.value) {
+        auto value = std::get<OutputPosition>(received.value->record.payload);
+        assert(value.observed_ns == ++observed);
+        assert(value.valid == (observed == 65));
+        assert(value.sample_position == (observed == 65 ? 3u : 0u));
+      } else assert(received.status == ReceiveResult::Status::would_block);
+      uv_run(&loop, UV_RUN_NOWAIT);
+    }
+  }
+  uv_run(&loop, UV_RUN_DEFAULT);
+  assert(closed && peer_ended == (mode == FinishCase::orderly_eof));
+  using Result = LocalConnection::FinishResult;
+  auto expected = mode == FinishCase::live ? Result::sent : mode == FinishCase::early_close ? Result::aborted : Result::peer_gone;
+  assert(connection->finish_result() == expected);
+  if (mode == FinishCase::live) assert(producer.receive().status == ReceiveResult::Status::closed);
+  connection.reset();
+  assert(uv_loop_close(&loop) == 0);
+}
+int main(){finish_timeline(FinishCase::live);finish_timeline(FinishCase::early_close);finish_timeline(FinishCase::orderly_eof);catch_up_after_late_frames();cycle(false,false,false);cycle(true,false,false);cycle(false,true,false);cycle(false,false,true);write_readiness();failure_while_waiting();eos_with_backpressured_controls();std::cout<<"libuv ownership/eligibility/acceptance/EOF/reentrant close/write readiness/terminal controls passed\n";}

@@ -27,14 +27,23 @@ export type LocalMediaRecord = { target: AttachmentKey } & (
   | { kind: 'cancel', request: bigint, throughSequence: bigint, turnId: string | null }
   | { kind: 'retired', request: bigint, throughSequence: bigint }
 )
+export type TimelineRecord = Exclude<LocalMediaRecord, {kind: 'frame' | 'state' | 'reuseAck' | 'cancel' | 'retired'}> | ({target: AttachmentKey} & (
+  | {kind: 'audio', sampleStart: bigint, sampleCount: bigint, pcm: Uint8Array}
+  | {kind: 'picture', sequence: bigint, allocation: bigint, samplePosition: bigint}
+  | {kind: 'outputPosition', samplePosition: bigint, observedNs: bigint, valid: boolean}
+  | {kind: 'pictureReleased', sequence: bigint, allocation: bigint, submissionReceiptNs: bigint}
+))
 export const ABGR8888 = 0x34324241
-const VERSION = 2
 const HEADER_BYTES = 16
 const MAGIC = [0x44, 0x32, 0x4c, 0x4d]
 type Encoding = 'u8' | 'u16' | 'u32' | 'u64' | 'bool' | 'string' | 'optional' | 'blob'
 type Schema = readonly (readonly [string, Encoding])[]
-const schemas: Readonly<Record<LocalMediaRecord['kind'], { code: number, fields: Schema }>> = {
+const schemas: Readonly<Record<(LocalMediaRecord | TimelineRecord)['kind'], { code: number, fields: Schema }>> = {
   attach: { code: 1, fields: [] },
+  audio: { code: 13, fields: [['sampleStart', 'u64'], ['sampleCount', 'u64'], ['pcm', 'blob']] },
+  picture: { code: 14, fields: [['sequence', 'u64'], ['allocation', 'u64'], ['samplePosition', 'u64']] },
+  outputPosition: { code: 15, fields: [['samplePosition', 'u64'], ['observedNs', 'u64'], ['valid', 'bool']] },
+  pictureReleased: { code: 16, fields: [['sequence', 'u64'], ['allocation', 'u64'], ['submissionReceiptNs', 'u64']] },
   layout: { code: 2, fields: [
     ['allocation', 'u64'], ['width', 'u32'], ['height', 'u32'], ['fourcc', 'u32'],
     ['stride', 'u64'], ['offset', 'u64'], ['modifier', 'u64'], ['extent', 'u64'],
@@ -133,36 +142,47 @@ class Reader {
   }
 }
 
-export function encodeLocalMedia(record: LocalMediaRecord): Uint8Array {
+function checkKind(version: number, code: number) {
+  if (version === 2 && code >= 1 && code <= 12) return
+  if (version === 3 && (code <= 4 || (code >= 8 && code <= 10) || code >= 13)) return
+  fail('unsupported record kind for local media version')
+}
+export function encodeLocalMedia(record: LocalMediaRecord, version?: 2): Uint8Array
+export function encodeLocalMedia(record: TimelineRecord, version: 3): Uint8Array
+export function encodeLocalMedia(record: LocalMediaRecord | TimelineRecord, version = 2): Uint8Array {
   if (!Object.prototype.hasOwnProperty.call(schemas, record.kind)) return fail('unsupported record kind')
   const schema = schemas[record.kind]
+  checkKind(version, schema.code)
   const body = new Writer()
   for (const value of [record.target.sessionId, record.target.generation, record.target.attachment]) body.write(value, 'string')
   const fields = record as unknown as Record<string, unknown>
   for (const [name, encoding] of schema.fields) body.write(fields[name], encoding)
   const payload = body.bytes(), header = new Writer()
   for (const byte of MAGIC) header.write(byte, 'u8')
-  header.write(VERSION, 'u16'); header.write(schema.code, 'u16'); header.write(BigInt(payload.byteLength), 'u64')
+  header.write(version, 'u16'); header.write(schema.code, 'u16'); header.write(BigInt(payload.byteLength), 'u64')
   const data = new Uint8Array(HEADER_BYTES + payload.byteLength)
   data.set(header.bytes()); data.set(payload, HEADER_BYTES)
   return data
 }
 
-export function decodeLocalMedia(bytes: Uint8Array): LocalMediaRecord {
+export function decodeLocalMedia(bytes: Uint8Array, version?: 2): LocalMediaRecord
+export function decodeLocalMedia(bytes: Uint8Array, version: 3): TimelineRecord
+export function decodeLocalMedia(bytes: Uint8Array, version = 2): TimelineRecord | LocalMediaRecord {
   if (!(bytes instanceof Uint8Array)) return fail('byte buffer required')
   // Buffer is a Uint8Array subclass whose slice() aliases memory. Always make
   // an actual owned byte copy before returning decoded data asynchronously.
   const reader = new Reader(new Uint8Array(bytes))
   for (const byte of MAGIC) if (reader.read('u8') !== byte) return fail('unsupported local media protocol')
-  if (reader.read('u16') !== VERSION) return fail('unsupported local media protocol')
+  if (reader.read('u16') !== version) return fail('unsupported local media protocol')
   const code = reader.read('u16')
   const entry = Object.entries(schemas).find(([, schema]) => schema.code === code)
   if (!entry) return fail('unsupported record kind')
+  checkKind(version, Number(code))
   if (reader.read('u64') !== BigInt(reader.remaining)) return fail('record length mismatch')
   const target = { sessionId: reader.read('string') as string, generation: reader.read('string') as string,
     attachment: reader.read('string') as string }
   const fields: Record<string, unknown> = {}
   for (const [name, encoding] of entry[1].fields) fields[name] = reader.read(encoding)
   if (reader.remaining !== 0) return fail('trailing record bytes')
-  return { kind: entry[0], target, ...fields } as LocalMediaRecord
+  return { kind: entry[0], target, ...fields } as LocalMediaRecord | TimelineRecord
 }

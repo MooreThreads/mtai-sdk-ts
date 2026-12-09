@@ -1,5 +1,5 @@
 #include "async_playback.h"
-#include "local_media_protocol.h"
+#include "node_media_version.h"
 #include <node_api.h>
 #include <cstring>
 #include <memory>
@@ -37,22 +37,22 @@ bool actual_buffer(napi_env env,napi_value value){
   checked(napi_get_named_property(env,constructor,"isBuffer",&predicate));checked(napi_call_function(env,constructor,predicate,1,&value,&result));
   bool buffer=false;checked(napi_get_value_bool(env,result,&buffer));return buffer;
 }
-Record wire(napi_env env,napi_value value,napi_ref predicate=nullptr){
+Record wire(napi_env env,napi_value value,napi_ref predicate=nullptr,uint16_t version=2){
   bool buffer=false;
   if(predicate){napi_value function,global,result;checked(napi_get_reference_value(env,predicate,&function));checked(napi_get_global(env,&global));checked(napi_call_function(env,global,function,1,&value,&result));checked(napi_get_value_bool(env,result,&buffer));}
   else buffer=actual_buffer(env,value);
   if(!buffer)throw ProtocolError("wire Buffer required");
   void* data;size_t size;checked(napi_get_buffer_info(env,value,&data,&size));std::vector<uint8_t> bytes(size);
   if(size)std::memcpy(bytes.data(),data,size);
-  return decode(bytes);
+  return decode(bytes,version);
 }
 struct NodePlayback : std::enable_shared_from_this<NodePlayback> {
   napi_env env;napi_ref callback=nullptr,resource=nullptr,buffer_predicate=nullptr;napi_async_context context=nullptr;napi_async_cleanup_hook_handle hook=nullptr;
-  Target target;Layout layout;uint64_t second_allocation=0;std::shared_ptr<AsyncPlayback> playback;
+  uint16_t version;uint64_t next_sample=0;Target target;Layout layout;uint64_t second_allocation=0;std::shared_ptr<AsyncPlayback> playback;
   std::shared_ptr<NodePlayback> keepalive;
   std::list<napi_deferred> closes,stops;
   bool cleanup=false,closed=false,closing=false,reporting=false;
-  NodePlayback(napi_env e,Target t,Layout l):env(e),target(std::move(t)),layout(l){}
+  NodePlayback(napi_env e,Target t,Layout l,uint16_t v):env(e),version(v),target(std::move(t)),layout(l){}
   void emit(napi_value event){
     if(cleanup || !callback || closing)return;
     napi_value function,global,result;checked(napi_get_reference_value(env,callback,&function));checked(napi_get_global(env,&global));
@@ -137,6 +137,19 @@ napi_value submit(napi_env env,napi_callback_info info){return guarded(env,[&]{
   self->playback->submit(ResolvedFrame{self->target,std::move(*frame),EffectiveState{effective->turn,effective->audio_active},PhaseDecision{}});
   return undefined(env);
 });}
+napi_value submit_audio(napi_env env,napi_callback_info info){return guarded(env,[&]{
+  size_t count=1; napi_value args[1]; auto self=owner(env,info,count,args);
+  if (count!=1 || self->closing || self->closed) throw ProtocolError("audio requires live playback");
+  auto record=wire(env,args[0],self->buffer_predicate,self->version);
+  auto* audio=std::get_if<AudioRange>(&record.payload);
+  if (!audio || !(record.target==self->target) || audio->sample_start!=self->next_sample ||
+      !audio->sample_count || audio->sample_count>UINT64_MAX-self->next_sample ||
+      audio->sample_count!=audio->pcm.size()/(self->layout.channels*2) ||
+      audio->pcm.size()%(self->layout.channels*2)) throw ProtocolError("unmatched audio range");
+  auto end=audio->sample_start+audio->sample_count;
+  self->playback->submit(std::move(*audio)); self->next_sample=end;
+  return undefined(env);
+});}
 napi_value stop(napi_env env,napi_callback_info info){return guarded(env,[&]{
   size_t count=4;napi_value args[4];auto self=owner(env,info,count,args);if(count!=4)throw ProtocolError("captured target and turn required");
   if(self->closing || self->closed)throw ProtocolError("playback closed");
@@ -159,26 +172,27 @@ napi_value close(napi_env env,napi_callback_info info){return guarded(env,[&]{si
   return promise;
 });}
 napi_value create(napi_env env,napi_callback_info info){return guarded(env,[&]{
-  size_t count=2;napi_value args[2];checked(napi_get_cb_info(env,info,&count,args,nullptr,nullptr));if(count!=2)throw ProtocolError("layout Buffer and callback required");
+  size_t count=3;napi_value args[3];checked(napi_get_cb_info(env,info,&count,args,nullptr,nullptr));if(count!=2 && count!=3)throw ProtocolError("layout Buffer and callback required");
   bool array=false;uint32_t length=0;checked(napi_is_array(env,args[0],&array));
   if(!array)throw ProtocolError("two layout Buffers required");
   checked(napi_get_array_length(env,args[0],&length));if(length!=2)throw ProtocolError("two layout Buffers required");
   napi_value first,second;checked(napi_get_element(env,args[0],0,&first));checked(napi_get_element(env,args[0],1,&second));
-  auto record=wire(env,first),other=wire(env,second);
+  const uint16_t version=count==3?media_version(env,args[2]):2;
+  auto record=wire(env,first,nullptr,version),other=wire(env,second,nullptr,version);
   auto* layout=std::get_if<Layout>(&record.payload);auto* next=std::get_if<Layout>(&other.payload);
   if(!layout || !next || !(record.target==other.target))throw ProtocolError("matching LAYOUT pair required");
   validate_layout_pair(*layout,*next);
   napi_valuetype type;checked(napi_typeof(env,args[1],&type));if(type!=napi_function)throw ProtocolError("callback required");
-  auto self=std::make_shared<NodePlayback>(env,std::move(record.target),*layout);
+  auto self=std::make_shared<NodePlayback>(env,std::move(record.target),*layout,version);
   self->second_allocation=next->allocation;
   napi_value object;checked(napi_create_object(env,&object));auto holder=std::make_unique<Holder>(self);
   checked(napi_wrap(env,object,holder.get(),finalized,nullptr,nullptr));holder.release();
   napi_property_descriptor methods[]={
-    {"submitEligible",nullptr,submit,nullptr,nullptr,nullptr,napi_default,nullptr},
-    {"stop",nullptr,stop,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {version==2?"submitEligible":"submitAudio",nullptr,version==2?submit:submit_audio,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"end",nullptr,end,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"close",nullptr,close,nullptr,nullptr,nullptr,napi_default,nullptr}};
-  checked(napi_define_properties(env,object,4,methods));
+  checked(napi_define_properties(env,object,3,methods));
+  if(version==2){napi_property_descriptor method{"stop",nullptr,stop,nullptr,nullptr,nullptr,napi_default,nullptr};checked(napi_define_properties(env,object,1,&method));}
   try{
     checked(napi_create_reference(env,args[1],1,&self->callback));
     napi_value global,buffer,predicate;checked(napi_get_global(env,&global));checked(napi_get_named_property(env,global,"Buffer",&buffer));checked(napi_get_named_property(env,buffer,"isBuffer",&predicate));checked(napi_create_reference(env,predicate,1,&self->buffer_predicate));
@@ -189,6 +203,13 @@ napi_value create(napi_env env,napi_callback_info info){return guarded(env,[&]{
     PlaybackEvents events;
     events.ready=[self]{auto* raw=self.get();raw->dispatch([&]{raw->emit(raw->event("audioReady"));});};
     events.stopped=[self]{self->dispatch([&]{if(!self->stops.empty()){auto deferred=self->stops.front();self->stops.pop_front();checked(napi_resolve_deferred(self->env,deferred,undefined(self->env)));}});};
+    events.position=[self](OutputPosition position){self->dispatch([&]{
+      auto value=self->event("outputPosition");
+      integer(self->env,value,"samplePosition",position.sample_position);
+      integer(self->env,value,"observedNs",position.observed_ns);
+      napi_value valid;checked(napi_get_boolean(self->env,position.valid,&valid));property(self->env,value,"valid",valid);
+      self->emit(value);
+    });};
     events.drained=[self]{auto* raw=self.get();raw->dispatch([&]{raw->emit(raw->event("drained"));});};
     events.completed=[self](std::vector<PcmCompletion> values){auto* raw=self.get();raw->dispatch([&]{
       for(const auto& completion:values){if(raw->closing)break;auto value=raw->event("pcmCompleted");
@@ -207,6 +228,8 @@ napi_value initialize(napi_env env,napi_value exports){
  try{
   napi_value function;if(napi_create_function(env,"createPlayback",NAPI_AUTO_LENGTH,create,nullptr,&function)!=napi_ok)return nullptr;
   if(napi_set_named_property(env,exports,"createPlayback",function)!=napi_ok)return nullptr;
+  napi_value version; checked(napi_create_uint32(env,3,&version));
+  property(env,exports,"localMediaVersion",version);
   install_node_connection(env,exports);
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
   mtai_install_fixture(env,exports);

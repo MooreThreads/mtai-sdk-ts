@@ -11,6 +11,7 @@ namespace mtai::avatar {
 struct PlaybackEvents {
   std::function<void()> ready;
   std::function<void(std::vector<PcmCompletion>)> completed;
+  std::function<void(OutputPosition)> position;
   std::function<void()> drained;
   std::function<void(std::string)> failed;
   std::function<void()> stopped; // each successful scoped command, FIFO on uv
@@ -22,17 +23,18 @@ class AsyncPlayback : public std::enable_shared_from_this<AsyncPlayback> {
  public:
   static std::shared_ptr<AsyncPlayback> open(uv_loop_t*,Target,Layout,PlaybackEvents);
   void submit(ResolvedFrame);
+  void submit(AudioRange);
   void stop(Target,std::string turn);
   void end();
   void close();
  private:
   struct Stop {Target target;std::string turn;};
   struct End {};
-  using Command=std::variant<ResolvedFrame,Stop,End>;
+  using Command=std::variant<ResolvedFrame,AudioRange,Stop,End>;
   struct Ready {};
   struct Drained {};
   struct Stopped {};
-  using Event=std::variant<Ready,std::vector<PcmCompletion>,Drained,Stopped>;
+  using Event=std::variant<Ready,std::vector<PcmCompletion>,OutputPosition,Drained,Stopped>;
   AsyncPlayback(Target,Layout,PlaybackEvents);
   void enqueue(Command);
   void request_close(bool retry);
