@@ -59,6 +59,9 @@ unsigned invalid_media=0;bool unusable_buffer=false;
 std::atomic<unsigned> disconnect_attempts{0};bool disconnect_first_only=false;
 uint32_t queued_chunk_size=0,queued_chunk_offset=0;
 std::mutex rt_mutex;
+#ifdef MTAI_PIPEWIRE_NODE_FIXTURE
+std::mutex dispatch_mutex;
+#endif
 int invoke(void*,spa_invoke_func_t function,uint32_t seq,const void* data,size_t size,bool block,void* user) {
   assert(block);std::lock_guard<std::mutex> lock(rt_mutex);++barrier_count;
   return function(nullptr,false,seq,data,size,user);
@@ -68,6 +71,7 @@ spa_source* add_event(void* object,spa_source_event_func_t function,void* data) 
 }
 int signal_event(void* object,spa_source*) {auto* loop=static_cast<pw_thread_loop*>(object);
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
+  if(in_process){loop->event_pending=true;return 0;}
   std::lock_guard<std::recursive_mutex> lock(loop->mutex);loop->event(loop->event_data,1);
 #else
   loop->event_pending=true;
@@ -105,7 +109,12 @@ pw_thread_loop* pw_thread_loop_new(const char*,const spa_dict*) {
 pw_loop* pw_thread_loop_get_loop(pw_thread_loop* loop){return &loop->loop;}
 int pw_thread_loop_start(pw_thread_loop*){return 0;}
 void pw_thread_loop_stop(pw_thread_loop* loop){assert(!loop->stopped);loop->stopped=true;++stops;}
-void pw_thread_loop_destroy(pw_thread_loop* loop){delete loop;}
+void pw_thread_loop_destroy(pw_thread_loop* loop){
+#ifdef MTAI_PIPEWIRE_NODE_FIXTURE
+  std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex);
+#endif
+  delete loop;
+}
 void pw_thread_loop_lock(pw_thread_loop* loop){loop->mutex.lock();++pw_lock_depth;}
 void pw_thread_loop_unlock(pw_thread_loop* loop){assert(pw_lock_depth);--pw_lock_depth;loop->mutex.unlock();}
 void pw_thread_loop_wait(pw_thread_loop* loop){
@@ -116,10 +125,12 @@ void pw_thread_loop_wait(pw_thread_loop* loop){
 }
 void pw_thread_loop_signal(pw_thread_loop* loop,bool){loop->changed.notify_all();}
 pw_stream* pw_stream_new_simple(pw_loop* loop,const char*,pw_properties* props,const pw_stream_events* events,void* data) {
+  const char* config_name=props?pw_properties_get(props,PW_KEY_CONFIG_NAME):nullptr;
+  assert(config_name && std::strcmp(config_name,"client-rt.conf")==0);
   pw_properties_free(props);
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
   const char* mode=std::getenv("MTAI_TEST_OUTPUT_MODE");
-  disconnect_attempts=0;hold_buffer=hold_drain=bad_format=disconnect_first_only=false;
+  disconnect_attempts=0;drain_requested=false;hold_buffer=hold_drain=bad_format=disconnect_first_only=false;
   if(mode){hold_buffer=std::strcmp(mode,"pending")==0;hold_drain=std::strcmp(mode,"drain")==0;bad_format=std::strcmp(mode,"invalid")==0;disconnect_first_only=std::strcmp(mode,"close-fail")==0;}
 #endif
   auto* stream=new pw_stream;
@@ -156,13 +167,13 @@ int pw_stream_set_active(pw_stream* stream,bool active){
   if(!active && hold_pause){pause_requested=true;return 0;}
   stream->events->state_changed(stream->data,PW_STREAM_STATE_STREAMING,active?PW_STREAM_STATE_STREAMING:PW_STREAM_STATE_PAUSED,nullptr);return 0;
 }
-int pw_stream_flush(pw_stream* stream,bool drain){if(drain){++drains;drain_requested=true;
+int pw_stream_flush(pw_stream* stream,bool drain){if(drain){++drains;drain_requested=true;stream->chunk.size=0;
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
   if(hold_drain)if(const char* path=std::getenv("MTAI_TEST_WAIT_FILE")){std::ofstream signal(path);signal<<"drain pending";}
 #endif
   if(!hold_drain)stream->events->drained(stream->data);}else ++flushes;return 0;}
 int pw_stream_disconnect(pw_stream*){unsigned attempt=++disconnect_attempts;return (disconnect_first_only?attempt==1:fail_disconnect)?-EIO:0;}
-void pw_stream_destroy(pw_stream* stream){if(stream->buffer_added)stream->events->remove_buffer(stream->data,&stream->buffer);++destroys;delete stream;}
+void pw_stream_destroy(pw_stream* stream){{std::lock_guard<std::mutex> lock(rt_mutex);if(current==stream)current=nullptr;}if(stream->buffer_added)stream->events->remove_buffer(stream->data,&stream->buffer);++destroys;delete stream;}
 }
 void acceptance_and_output(){
   reset();hold_buffer=true;PipewireOutput output(target,layout(),notify,nullptr);std::atomic<bool> ready{false};
@@ -447,8 +458,26 @@ extern "C" void mtai_install_fixture(napi_env env,napi_value exports){
   napi_create_function(env,"consume",NAPI_AUTO_LENGTH,[](napi_env e,napi_callback_info)->napi_value {
     // Test device consumes the real adapter callback. No native borrowing or
     // inspection hook is added to production playback.
-    size_t bytes=process(current,0);napi_value result;
-    napi_create_buffer_copy(e,bytes,current->bytes,nullptr,&result);return result;
+    uint8_t copy[16]{};size_t bytes=0;
+    pw_thread_loop* owner=nullptr;
+    {std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex);
+      {std::lock_guard<std::mutex> lock(rt_mutex);
+        pw_stream* stream=current;
+        if(stream && !drain_requested.load()){
+          owner=stream->owner;
+          stream->buffer.requested=0;stream->dequeuable=true;in_process=true;
+          stream->events->process(stream->data);in_process=false;
+          bytes=stream->chunk.size;
+          if(bytes)std::memcpy(copy,stream->bytes,bytes);
+        }
+      }
+      if(owner && owner->event_pending.exchange(false)){
+        std::lock_guard<std::recursive_mutex> lock(owner->mutex);
+        owner->event(owner->event_data,1);
+      }
+    }
+    napi_value result;
+    napi_create_buffer_copy(e,bytes,copy,nullptr,&result);return result;
   },nullptr,&consume);napi_set_named_property(env,exports,"testConsume",consume);
   napi_create_function(env,"fault",NAPI_AUTO_LENGTH,[](napi_env e,napi_callback_info info)->napi_value {
     size_t count=1;napi_value args[1];napi_get_cb_info(e,info,&count,args,nullptr,nullptr);int32_t site=-1;napi_get_value_int32(e,args[0],&site);fail_allocation=site;

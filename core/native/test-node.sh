@@ -13,3 +13,7 @@ sources=("$here/local_media_protocol.cc" "$here/local_media_state.cc" "$here/pcm
   "${sources[@]}" "$here/test/test_pipewire_output.cc" "$here/test/node_connection_fixture.cc" $(pkg-config --libs libpipewire-0.3) "${UV_LIBRARY:--l:libuv.so.1}" -o "$1/mtai-avatar-test.node"
 node --expose-gc "$here/test/test_node_playback.cjs" "$1/mtai-avatar-test.node"
 node --expose-gc "$here/test/test_node_connection.cjs" "$1/mtai-avatar-test.node"
+node --expose-gc "$here/test/test_timeline_worker.cjs" "$1/mtai-avatar-test.node" --peer standalone
+renderer_src="${RENDERER_SRC:-$here/../../../renderer/src}"
+[[ -f "$renderer_src/local_media/broker.py" ]] || { printf 'Missing LocalMediaBroker under %s (set RENDERER_SRC)\n' "$renderer_src" >&2; exit 1; }
+RENDERER_SRC="$renderer_src" node --expose-gc "$here/test/test_timeline_worker.cjs" "$1/mtai-avatar-test.node" --peer broker

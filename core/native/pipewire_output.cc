@@ -43,6 +43,7 @@ void PipewireOutput::open(){
   completion_event_=pw_loop_add_event(main,event,this);if(!completion_event_)throw std::runtime_error("PipeWire completion event failed");
   custody_=std::make_unique<PcmCustody>(target_,layout_.channels,[this](auto command,void* data){barrier(command,data);},completed,this);
   stream_=pw_stream_new_simple(main,"mtai-avatar-output",pw_properties_new(
+    PW_KEY_CONFIG_NAME,"client-rt.conf",
     PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Playback",PW_KEY_MEDIA_ROLE,"Communication",nullptr),&callbacks_,this);
   if(!stream_)throw std::runtime_error("PipeWire output allocation failed");
   checked(pw_thread_loop_start(loop_),"start PipeWire output loop");started_=true;
