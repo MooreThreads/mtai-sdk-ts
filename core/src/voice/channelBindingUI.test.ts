@@ -231,3 +231,69 @@ test('a throwing logger never disturbs UI rendering, dismissal, or disposal', ()
   jest.runOnlyPendingTimers()
   expect(host.children).toHaveLength(0)
 })
+
+test('fades in looping WeChat ClawBot GIF after QR fades out, stays visible until message received, then fades out', () => {
+  const capture = captureLogger()
+  const ui = createChannelBindingUI(host, workflow, capture.logger)
+  ui.update(snapshot())
+  jest.advanceTimersByTime(20)
+  const root = host.querySelector('[data-binding-ui]') as HTMLElement
+  const qr = host.querySelector('[data-binding-qr]') as HTMLElement
+  const guide = host.querySelector('[data-binding-guide]') as HTMLElement
+  expect(qr.style.opacity).toBe('1')
+  expect(guide.hidden).toBe(true)
+
+  // QR scan completes -> QR fades out first, GIF does not appear before QR finishes fading.
+  ui.update(snapshot({ state: 'bound', revision: 2, qr_url: null, awaiting_first_message: true }))
+  expect(qr.style.opacity).toBe('0')
+  expect(guide.hidden).toBe(true)
+  expect(host.textContent).toContain('微信 ClawBot')
+
+  // After QR fade-out (180ms), GIF mounts at opacity 0 then fades in after 16ms.
+  jest.advanceTimersByTime(180)
+  expect(qr.hidden).toBe(true)
+  expect(qr.querySelector('svg')).toBeNull()
+  expect(guide.hidden).toBe(false)
+  expect(guide.style.opacity).toBe('0')
+  const img = guide.querySelector('img') as HTMLImageElement
+  expect(img).not.toBeNull()
+  expect(img.src).toMatch(/^data:image\/gif;base64,/)
+  jest.advanceTimersByTime(20)
+  expect(guide.style.opacity).toBe('1')
+
+  // Stays visible and looping indefinitely until a WeChat message arrives (no 3s auto-hide).
+  jest.advanceTimersByTime(60_000)
+  expect(root.hidden).toBe(false)
+  expect(guide.hidden).toBe(false)
+  expect(guide.style.opacity).toBe('1')
+
+  // User sends a message from WeChat -> GIF and overlay fade out cleanly.
+  ui.update(snapshot({ state: 'bound', revision: 3, qr_url: null, awaiting_first_message: false }))
+  expect(guide.style.opacity).toBe('0')
+  expect(root.style.opacity).toBe('0')
+  jest.advanceTimersByTime(180)
+  expect(guide.hidden).toBe(true)
+  expect(guide.querySelector('img')).toBeNull()
+  expect(root.hidden).toBe(true)
+  expect(capture.log).toHaveBeenCalledWith('channel_binding_ui guide_rendered')
+  expect(capture.log).toHaveBeenCalledWith('channel_binding_ui hide reason=message_received')
+  ui.dispose()
+})
+
+test('dismissing or starting a new QR while ClawBot GIF is visible clears the guide cleanly', () => {
+  const ui = createChannelBindingUI(host, workflow)
+  ui.update(snapshot({ state: 'bound', revision: 2, qr_url: null, awaiting_first_message: true }))
+  jest.advanceTimersByTime(20)
+  const guide = host.querySelector('[data-binding-guide]') as HTMLElement
+  const qr = host.querySelector('[data-binding-qr]') as HTMLElement
+  expect(guide.hidden).toBe(false)
+  expect(guide.style.opacity).toBe('1')
+
+  // New binding QR replaces the guide immediately.
+  ui.update(snapshot({ operation_id: 'two', state: 'qr', revision: 1, qr_url: 'https://qr.example/2' }))
+  expect(guide.hidden).toBe(true)
+  expect(guide.querySelector('img')).toBeNull()
+  expect(qr.hidden).toBe(false)
+  expect(qr.querySelector('svg')).not.toBeNull()
+  ui.dispose()
+})

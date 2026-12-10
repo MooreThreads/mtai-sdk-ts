@@ -1,6 +1,7 @@
 import qrcode from 'qrcode-generator'
 import type { Logger } from '../types'
 import type { ChannelBindingError, ChannelBindingSnapshot, ChannelBindingWorkflow } from './channelBinding'
+import { WECHAT_CLAWBOT_GUIDE_GIF_DATA_URI } from './wechatGuideGif'
 
 const SAFE_UI_ERROR_CODES = new Set([
   'invalid_arguments',
@@ -10,6 +11,7 @@ const SAFE_UI_ERROR_CODES = new Set([
 ])
 
 const FADE_MS = 180
+const AWAITING_FIRST_MESSAGE_TEXT = '微信绑定成功，请在微信中选择「微信 ClawBot」并发送任意一条消息'
 const messages: Record<ChannelBindingSnapshot['state'], string> = {
   initiating: '正在准备微信二维码…', qr: '请使用微信扫描二维码', scanned: '已扫描，请在微信中确认',
   expired: '二维码已更新，请重新扫描', verification: '请输入微信显示的验证码',
@@ -63,7 +65,7 @@ export function createChannelBindingUI(
   const root = document.createElement('section')
   root.dataset.bindingUi = ''
   root.setAttribute('aria-live', 'polite')
-  root.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;width:min(220px,72%);max-height:calc(100% - 24px);overflow:auto;color:white;text-align:center;pointer-events:auto'
+  root.style.cssText = `position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;width:min(240px,72%);max-height:calc(100% - 24px);overflow:auto;color:white;text-align:center;pointer-events:auto;opacity:1;transition:opacity ${FADE_MS}ms ease`
   root.hidden = true
   const qr = document.createElement('div')
   qr.dataset.bindingQr = ''
@@ -71,6 +73,10 @@ export function createChannelBindingUI(
   qr.setAttribute('aria-label', '微信绑定二维码')
   qr.style.cssText = `width:100%;opacity:0;transition:opacity ${FADE_MS}ms ease`
   qr.style.aspectRatio = '1'
+  const guide = document.createElement('div')
+  guide.dataset.bindingGuide = ''
+  guide.style.cssText = `width:100%;opacity:0;transition:opacity ${FADE_MS}ms ease`
+  guide.hidden = true
   const status = document.createElement('p')
   const form = document.createElement('form')
   const input = document.createElement('input')
@@ -91,17 +97,65 @@ export function createChannelBindingUI(
   }
   form.append(input, submit)
   form.hidden = true
-  root.append(qr, status, form, verification, dismiss)
+  root.append(qr, guide, status, form, verification, dismiss)
   container.append(root)
 
   let current: ChannelBindingSnapshot | undefined
   let disposed = false
   let generation = 0
   let targetQr: string | null = null
+  let targetGuide = false
   let transition: ReturnType<typeof setTimeout> | undefined
   let appearance: ReturnType<typeof setTimeout> | undefined
+  let guideTransition: ReturnType<typeof setTimeout> | undefined
+  let guideAppearance: ReturnType<typeof setTimeout> | undefined
   let hiding: ReturnType<typeof setTimeout> | undefined
   let success: ReturnType<typeof setTimeout> | undefined
+
+  function clearGuideImmediate() {
+    targetGuide = false
+    clearTimeout(guideTransition)
+    clearTimeout(guideAppearance)
+    guide.style.opacity = '0'
+    guide.hidden = true
+    guide.replaceChildren()
+  }
+
+  function showGuide(visible: boolean, waitForQrFade: boolean) {
+    if (targetGuide === visible) return
+    targetGuide = visible
+    clearTimeout(guideTransition)
+    clearTimeout(guideAppearance)
+    if (!visible) {
+      guide.style.opacity = '0'
+      if (!guide.hidden || guide.childElementCount) {
+        guideTransition = setTimeout(() => {
+          if (targetGuide || disposed) return
+          guide.hidden = true
+          guide.replaceChildren()
+        }, FADE_MS)
+      }
+      return
+    }
+    const mount = () => {
+      if (!targetGuide || disposed) return
+      qr.hidden = true
+      guide.replaceChildren()
+      const img = document.createElement('img')
+      img.src = WECHAT_CLAWBOT_GUIDE_GIF_DATA_URI
+      img.alt = '在微信中选择 微信 ClawBot 并发送任意一条消息'
+      img.style.cssText = 'display:block;width:100%;height:auto;border-radius:18px;box-shadow:0 12px 32px rgba(0,0,0,0.4)'
+      guide.append(img)
+      guide.style.opacity = '0'
+      guide.hidden = false
+      logUi('log', 'channel_binding_ui guide_rendered')
+      guideAppearance = setTimeout(() => {
+        if (targetGuide && !disposed) guide.style.opacity = '1'
+      }, 16)
+    }
+    if (waitForQrFade) guideTransition = setTimeout(mount, FADE_MS)
+    else mount()
+  }
 
   function showQr(text: string | null) {
     if (targetQr === text) return
@@ -113,6 +167,7 @@ export function createChannelBindingUI(
       qr.replaceChildren()
       if (!text || disposed) return
       try {
+        qr.hidden = false
         qr.append(qrSvg(text))
         logUi('log', 'channel_binding_ui qr_rendered')
         appearance = setTimeout(() => { qr.style.opacity = '1' }, 16)
@@ -125,14 +180,19 @@ export function createChannelBindingUI(
     else replace()
   }
 
-  function hide(reason: 'cancelled' | 'bound' | 'dismiss') {
+  function hide(reason: 'cancelled' | 'bound' | 'message_received' | 'dismiss') {
     logUi('log', `channel_binding_ui hide reason=${reason}`)
     generation++
     input.value = ''
     form.hidden = true
     showQr(null)
+    showGuide(false, false)
+    root.style.opacity = '0'
     clearTimeout(hiding)
-    hiding = setTimeout(() => { root.hidden = true }, FADE_MS)
+    hiding = setTimeout(() => {
+      root.hidden = true
+      qr.hidden = false
+    }, FADE_MS)
   }
 
   const onDismiss = () => {
@@ -178,11 +238,23 @@ export function createChannelBindingUI(
       input.value = ''
       submit.disabled = false
       verification.textContent = ''
-      status.textContent = messages[snapshot.state]
-      root.hidden = false
-      form.hidden = snapshot.state !== 'verification' || !snapshot.verification
+      const awaitingFirstMessage = snapshot.state === 'bound' && snapshot.awaiting_first_message === true
+      const messageReceived = snapshot.state === 'bound' && snapshot.awaiting_first_message === false
+      status.textContent = awaitingFirstMessage ? AWAITING_FIRST_MESSAGE_TEXT : messages[snapshot.state]
       if (snapshot.state === 'cancelled') { hide('cancelled'); return }
+      if (messageReceived) { hide('message_received'); return }
+      root.hidden = false
+      root.style.opacity = '1'
+      form.hidden = snapshot.state !== 'verification' || !snapshot.verification
       const terminal = snapshot.state === 'bound' || snapshot.state === 'failed'
+      const hadQr = qr.childElementCount > 0
+      if (awaitingFirstMessage) {
+        showQr(null)
+        showGuide(true, hadQr)
+        return
+      }
+      clearGuideImmediate()
+      qr.hidden = false
       showQr(terminal ? null : snapshot.qr_url || (sameOperation ? targetQr : null))
       if (snapshot.state === 'bound') success = setTimeout(() => hide('bound'), 3000)
     },
@@ -193,6 +265,7 @@ export function createChannelBindingUI(
         : 'unknown'
       logUi('warn', `channel_binding_ui error code=${code}`)
       root.hidden = false
+      root.style.opacity = '1'
       status.textContent = error.message
     },
     dispose() {
@@ -202,7 +275,7 @@ export function createChannelBindingUI(
       }
       disposed = true
       generation++
-      for (const timer of [transition, appearance, hiding, success]) clearTimeout(timer)
+      for (const timer of [transition, appearance, guideTransition, guideAppearance, hiding, success]) clearTimeout(timer)
       input.value = ''
       dismiss.removeEventListener('click', onDismiss)
       form.removeEventListener('submit', onSubmit)

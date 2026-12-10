@@ -856,4 +856,78 @@ describe('binding lifecycle logging', () => {
     })
     failing.dispose()
   })
+
+  test('continues monitoring bound operation while awaiting_first_message is true and stops once false', async () => {
+    const snapshots: ChannelBindingSnapshot[] = []
+    const requests: string[] = []
+    const firstMessageGate = deferred<Response>()
+    const fetchImpl = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      requests.push(url)
+      if (url.endsWith('/bindings')) {
+        return response({ status: 'initiated', ...snapshot({ state: 'qr', revision: 1 }) })
+      }
+      if (url.includes('after_revision=1')) {
+        return response(snapshot({
+          state: 'bound', revision: 2, qr_url: null, error: null, awaiting_first_message: true,
+        }))
+      }
+      if (url.includes('after_revision=2')) {
+        return firstMessageGate.promise
+      }
+      throw new Error(`unexpected request: ${url}`)
+    })
+    const workflow = createChannelBindingWorkflow({
+      endpoint: 'http://127.0.0.1:8781',
+      fetch: fetchImpl,
+      onSnapshot: value => snapshots.push(value),
+    })
+
+    await workflow.handleToolCall(toolCall())
+    await flush()
+    expect(snapshots.map(s => [s.state, s.revision, s.awaiting_first_message])).toEqual([
+      ['qr', 1, undefined],
+      ['bound', 2, true],
+    ])
+    expect(requests.some(url => url.includes('after_revision=2'))).toBe(true)
+
+    firstMessageGate.resolve(response(snapshot({
+      state: 'bound', revision: 3, qr_url: null, error: null, awaiting_first_message: false,
+    })))
+    await flush()
+    await flush()
+    expect(snapshots[snapshots.length - 1]).toEqual(snapshot({
+      state: 'bound', revision: 3, qr_url: null, error: null, awaiting_first_message: false,
+    }))
+    // Monitoring stops once awaiting_first_message becomes false.
+    expect(requests.some(url => url.includes('after_revision=3'))).toBe(false)
+    workflow.dispose()
+  })
+
+  test('allows local dismissal while bound operation is awaiting_first_message', async () => {
+    let aborted = false
+    const pendingPoll = deferred<Response>()
+    const fetchImpl = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/bindings')) {
+        return response({
+          status: 'initiated',
+          ...snapshot({ state: 'bound', revision: 2, qr_url: null, error: null, awaiting_first_message: true }),
+        })
+      }
+      init?.signal?.addEventListener('abort', () => { aborted = true })
+      return pendingPoll.promise
+    })
+    const workflow = createChannelBindingWorkflow({
+      endpoint: 'http://127.0.0.1:8781',
+      fetch: fetchImpl,
+    })
+
+    await workflow.handleToolCall(toolCall())
+    await flush()
+    expect(workflow.cancel('binding-1')).toBe(true)
+    expect(aborted).toBe(true)
+    expect(workflow.snapshot?.state).toBe('cancelled')
+    workflow.dispose()
+  })
 })

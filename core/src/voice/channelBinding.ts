@@ -34,6 +34,7 @@ export type ChannelBindingSnapshot = {
   qr_url: string | null,
   verification: { required: true, retry: boolean } | null,
   error?: 'login_failed' | null,
+  awaiting_first_message?: boolean,
 }
 
 export type VoiceClientToolCall = {
@@ -108,8 +109,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isTerminal(state: BindingState): boolean {
-  return TERMINAL_STATES.has(state)
+function isMonitoringDone(snapshot: ChannelBindingSnapshot): boolean {
+  if (snapshot.state === 'bound') return snapshot.awaiting_first_message !== true
+  return TERMINAL_STATES.has(snapshot.state)
 }
 
 function cloneSnapshot(snapshot: ChannelBindingSnapshot): ChannelBindingSnapshot {
@@ -151,6 +153,14 @@ function parseSnapshot(value: unknown): ChannelBindingSnapshot {
     error = value.error as 'login_failed' | null
   }
 
+  let awaitingFirstMessage: boolean | undefined
+  if ('awaiting_first_message' in value && value.awaiting_first_message !== undefined) {
+    if (typeof value.awaiting_first_message !== 'boolean') {
+      throw new Error('invalid binding snapshot')
+    }
+    awaitingFirstMessage = value.awaiting_first_message
+  }
+
   return {
     operation_id: value.operation_id,
     state: value.state as BindingState,
@@ -158,6 +168,7 @@ function parseSnapshot(value: unknown): ChannelBindingSnapshot {
     qr_url: value.qr_url as string | null,
     verification,
     ...(error !== undefined ? { error } : {}),
+    ...(awaitingFirstMessage !== undefined ? { awaiting_first_message: awaitingFirstMessage } : {}),
   }
 }
 
@@ -331,18 +342,18 @@ export function createChannelBindingWorkflow(
           && operationId === id
           && operationGeneration === generation
           && current !== undefined
-          && !isTerminal(current.state)) {
+          && !isMonitoringDone(current)) {
         const next = await getSnapshot(id, after, signal)
         if (operationId !== id || operationGeneration !== generation) return
         if (next.operation_id !== id) {
           throw safeError('binding_unavailable')
         }
-        if (next.revision <= after && !isTerminal(next.state)) {
+        if (next.revision <= after && !isMonitoringDone(next)) {
           throw safeError('binding_unavailable')
         }
         reportSnapshot(next)
         after = next.revision
-        if (isTerminal(next.state)) return
+        if (isMonitoringDone(next)) return
       }
     } catch (error) {
       if (disposed || operationId !== id || operationGeneration !== generation) return
@@ -355,7 +366,7 @@ export function createChannelBindingWorkflow(
   }
 
   const ensureMonitoring = (snapshot: ChannelBindingSnapshot) => {
-    if (disposed || isTerminal(snapshot.state) || monitors.has(snapshot.operation_id)) return
+    if (disposed || isMonitoringDone(snapshot) || monitors.has(snapshot.operation_id)) return
     const id = snapshot.operation_id
     const controller = operationControllers.get(id)
     const pending = monitorOperation(id, snapshot.revision, operationGeneration, controller?.signal)
@@ -391,8 +402,9 @@ export function createChannelBindingWorkflow(
   const cancelOperation = (id: string): boolean => {
     if (disposed || operationId !== id || current === undefined) return false
     if (current.state === 'cancelled') return true
-    // A failed login stops monitoring, but its visible failure can be dismissed.
-    if (current.state === 'bound') return false
+    // A failed login or post-bind first-message guide can be dismissed locally;
+    // a settled bound operation with no pending guide cannot be cancelled.
+    if (current.state === 'bound' && current.awaiting_first_message !== true) return false
     const previousState = current.state
     const previousRevision = current.revision
     operationControllers.get(id)?.abort()
