@@ -22,7 +22,7 @@ function fixture(){
  })
  const close=jest.fn(),release=jest.fn(),frame={displayWidth:4,displayHeight:3,close} as unknown as VideoFrame
  const imported={getVideoFrame:()=>frame,release}
- return {bridge,canvas,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g',allocation=7n)=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation,sequence},rowOrigin:1})}
+ return {bridge,canvas,retired,handlers,messages,close,release,imported,receive:(sequence:bigint,generation='g',allocation=7n,samplePosition?:bigint)=>receive({importedSharedTexture:imported},{identity:{...target,generation,allocation,sequence},rowOrigin:1,...(samplePosition!==undefined?{samplePosition}:{})})}
 }
 beforeEach(()=>{submit.mockReset();dispose.mockReset();resize.mockReset();checkReady.mockReset();defaultIpc.on.mockClear();defaultIpc.invoke.mockClear();expose.mockClear();defaultShared.setSharedTextureReceiver.mockClear()})
 it('window bridge owns the hidden receiver and moves its same-avatar cover without another native attachment',async()=>{
@@ -128,4 +128,34 @@ it('a throwing window subscriber does not suppress later subscribers',async()=>{
  const later=jest.fn();bridge.subscribe(()=>{throw Error('observer failed')});bridge.subscribe(later)
  defaultIpc.on.mock.calls.find(([channel])=>channel==='mtai:avatar:event')![1](null,{type:'frameApplied',generation:'g',sequence:1n})
  expect(later).toHaveBeenCalledWith(expect.objectContaining({sequence:1n}));expect(error).toHaveBeenCalled();error.mockRestore();await bridge.dispose()
+})
+
+it('retires overdue v3 pictures unseen on position updates and receive while document is hidden without rAF', async () => {
+ const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+ const raf = jest.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1)
+ const caf = jest.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+ Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+ try {
+  const f = fixture()
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.release.mockClear(); submit.mockClear(); f.messages.length = 0
+  // Picture arrives before audio position catches up; rAF is paused while hidden.
+  await f.receive(1n, 'g', 7n, 100n)
+  expect(f.messages).toEqual([])
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 100n, valid: true })
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.unseen, { identity: { ...target, allocation: 7n, sequence: 1n } }]])
+  // Picture arriving already overdue while hidden retires immediately without rAF.
+  await f.receive(2n, 'g', 8n, 90n)
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(2)
+  expect(f.messages[1]).toEqual([avatarChannels.unseen, { identity: { ...target, allocation: 8n, sequence: 2n } }])
+  await f.bridge.dispose()
+ } finally {
+  raf.mockRestore(); caf.mockRestore()
+  if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
+  else delete (document as any).hidden
+ }
 })

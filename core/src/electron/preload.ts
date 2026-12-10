@@ -87,6 +87,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
   let refreshId: number | undefined, samplePosition: bigint | undefined
+  const isHidden = () => typeof document !== 'undefined' && document.hidden === true
   const refresh = () => {
     refreshId = undefined
     if (!receiver || disposed || retirement) return
@@ -94,7 +95,12 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     refreshId = requestAnimationFrame(refresh)
   }
   const position = (_event: unknown, value: { target: AttachmentKey, samplePosition: bigint, valid: boolean }) => {
-    if (prepared?.version === 3 && same(value.target, prepared.target)) samplePosition = value.valid ? value.samplePosition : undefined
+    if (prepared?.version === 3 && same(value.target, prepared.target)) {
+      samplePosition = value.valid ? value.samplePosition : undefined
+      if (samplePosition !== undefined && isHidden() && receiver && !disposed && !retirement) {
+        receiver.retireOverdue(samplePosition)
+      }
+    }
   }
   let graphicsTarget: AttachmentKey | undefined
   let contextLost = false
@@ -164,6 +170,9 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     }
     if (!receiver) { importedSharedTexture.release(); return }
     receiver.receive(importedSharedTexture, message)
+    if (prepared.version === 3 && samplePosition !== undefined && isHidden() && !disposed && !retirement) {
+      receiver.retireOverdue(samplePosition)
+    }
   })
   return {
     resize(width: number, height: number) {
