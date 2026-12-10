@@ -15,15 +15,20 @@ class Socket {
   close() { this.closed = true; this.onclose?.() }
 }
 function fixture() {
-  const scope = abortable(); let accept!: () => void, finishStop!: () => void
+  const scope = abortable(); let accept!: () => void, rejectAttach!: (error: Error) => void, finishStop!: () => void
   const targets: AvatarAttachment[] = [], retirement = new Promise<void>(resolve => { finishStop = resolve })
-  const bridge: AvatarBridge = { attach: target => { targets.push(target); return new Promise<void>(resolve => { accept = resolve }) },
-    stop: jest.fn(() => retirement), subscribe: () => () => {}, dispose: async () => {}, mount: () => {}, unmount: () => {} }
+  const listeners = new Set<(event: any) => void>()
+  const bridge: AvatarBridge = {
+    attach: target => { targets.push(target); return new Promise<void>((resolve, reject) => { accept = resolve; rejectAttach = reject }) },
+    stop: jest.fn(() => retirement),
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    dispose: async () => {}, mount: () => {}, unmount: () => {},
+  }
   ;(globalThis as any).mtaiAvatar = bridge
   const config = hooks.dh2d.defaultConfig({ videoId: 'avatar', voiceClient: { interaction_endpoint: 'ws://localhost:8780/base?keep=1' } })
   const connecting = connectVoiceClient(hooks.logger, { container: document.body }, config, scope)
   void connecting.catch(() => {})
-  return { scope, connecting, targets, accept: () => accept(), finishStop }
+  return { scope, connecting, targets, listeners, accept: () => accept(), rejectAttach: (error: Error) => rejectAttach(error), finishStop }
 }
 beforeEach(() => { jest.useFakeTimers(); Socket.instances = []; (globalThis as any).WebSocket = Socket
  Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable: true, value: require('node:crypto').randomUUID }) })
@@ -55,3 +60,34 @@ test('pre-aborted entry creates neither socket nor media ownership', async () =>
   await expect(connectVoiceClient(hooks.logger, {}, hooks.dh2d.defaultConfig(), scope)).rejects.toThrow('connection aborted')
   expect(Socket.instances).toHaveLength(0)
 })
+test.each(['attach-reject', 'host-event'] as const)(
+  'initial media failure (%s) fails fast and retries after the unchanged 2s delay without waiting 60s',
+  async trigger => {
+    const f = fixture(); const first = Socket.instances[0]
+    first.message({ type: 'dh_2d_session_ready', session_id: 'canonical-1' }); await flush()
+    expect(first.sent).toEqual([])
+    if (trigger === 'attach-reject') {
+      f.rejectAttach(new Error('local media attachment failed'))
+    } else {
+      for (const listener of f.listeners) listener({ type: 'failed', generation: f.targets[0].generation, error: new Error('local media attachment failed') })
+      f.rejectAttach(new Error('local media attachment failed'))
+    }
+    await flush()
+    expect(first.closed).toBe(true)
+    expect(Socket.instances).toHaveLength(1)
+    // Native retirement still gates the replacement attempt before retry starts.
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(Socket.instances).toHaveLength(1)
+    f.finishStop(); await flush()
+    await jest.advanceTimersByTimeAsync(2000); await flush()
+    expect(Socket.instances).toHaveLength(2)
+    const retry = Socket.instances[1]
+    retry.message({ type: 'dh_2d_session_ready', session_id: 'canonical-2' }); await flush()
+    f.accept(); await flush()
+    expect(retry.sent[0].protocol_version).toBe(PROTOCOL_VERSION)
+    retry.message({ type: 'session.state', state: 'connected', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION })
+    const connection = await f.connecting
+    expect(connection.connected).toBe(true)
+    await connection.close()
+  },
+)

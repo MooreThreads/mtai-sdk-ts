@@ -15,18 +15,28 @@ async function connectOnce(logger: Logger, elements: DH2DPlayerElements, config:
     videoId: config.videoId, mediaHost: createAvatarMediaHost(), logger, audioInput: config.audioInput, bindingContainer: elements.container, binding })
   const unobserve = observe?.(connection)
   const unregister = scope.onabort(() => { void connection.close().catch(() => {}) })
+  let failMedia!: (error: Error) => void
+  const mediaFailure = new Promise<never>((_, reject) => { failMedia = reject })
+  void mediaFailure.catch(() => {})
+  const offMedia = connection.on('mediaStatus', status => {
+    if (status === 'failed') failMedia(new Error('local media attachment failed'))
+  })
   try {
-    await connection.ready
+    await Promise.race([connection.ready, mediaFailure])
     return connection
   } catch (error) {
     unobserve?.()
     await connection.close()
     throw error
-  } finally { unregister() }
+  } finally {
+    offMedia()
+    unregister()
+  }
 }
 
-/** Existing attempt timeout/retry coordinator; local attachment replaces only
- * RTC media. Media remount/failure never creates another conversation attempt. */
+/** Existing attempt timeout/retry coordinator; initial media failure rejects the
+ * pending handshake attempt for the existing retry delay, while post-handshake
+ * media remount/failure never creates another conversation attempt. */
 export async function connectVoiceClient(logger: Logger, elements: DH2DPlayerElements, config: ResolvedDH2DSessionConfig, abortable: Abortable,
   observe?: (connection: VoiceClientConnection) => () => void, binding?: ConversationBinding): Promise<VoiceClientConnection> {
   if (!config.voiceClient) throw new Error('voiceClient configuration is required')
@@ -38,8 +48,9 @@ export async function connectVoiceClient(logger: Logger, elements: DH2DPlayerEle
       return await withChild(abortable, async innerAbortable => {
         const tasks: Promise<VoiceClientConnection>[] = [connectOnce(rootLogger, elements, sessionConfig, innerAbortable, observe, binding)]
         const connectTimeout = config.connectTimeout
+        let timeout: ReturnType<typeof setTimeout> | undefined
         if (connectTimeout > 0) tasks.push(new Promise<VoiceClientConnection>((_, reject) => {
-          setTimeout(() => reject(new Error(`connect timeout after ${connectTimeout}ms`)), connectTimeout)
+          timeout = setTimeout(() => reject(new Error(`connect timeout after ${connectTimeout}ms`)), connectTimeout)
         }))
         try { return await Promise.race(tasks) }
         catch (error) {
@@ -47,6 +58,8 @@ export async function connectVoiceClient(logger: Logger, elements: DH2DPlayerEle
           const [attempt] = await Promise.allSettled([tasks[0]])
           if (attempt.status === 'rejected' && attempt.reason instanceof VoiceProtocolError) throw attempt.reason
           throw error
+        } finally {
+          if (timeout !== undefined) clearTimeout(timeout)
         }
       })
     } catch (error: any) {
