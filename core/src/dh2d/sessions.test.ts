@@ -148,3 +148,16 @@ test('a text acknowledgement timeout reconnects the session instead of terminati
   expect(ws.readyState).toBe(3)
   await f.session.close()
 })
+
+test('session overlay container layers above sibling Avatar without blocking clicks while keeping binding UI interactive', async () => {
+  const f = fixture()
+  await f.connected()
+  const overlay = f.parent.querySelector('#mt_dh2d_container') as HTMLElement
+  const bindingUi = overlay.querySelector('[data-binding-ui]') as HTMLElement
+  expect(overlay).not.toBeNull()
+  expect(bindingUi).not.toBeNull()
+  expect(Number(overlay.style.zIndex)).toBeGreaterThan(0)
+  expect(overlay.style.pointerEvents).toBe('none')
+  expect(bindingUi.style.pointerEvents).toBe('auto')
+  await f.session.close()
+})

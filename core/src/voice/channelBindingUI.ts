@@ -63,7 +63,7 @@ export function createChannelBindingUI(
   const root = document.createElement('section')
   root.dataset.bindingUi = ''
   root.setAttribute('aria-live', 'polite')
-  root.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;width:min(220px,72%);max-height:calc(100% - 24px);overflow:auto;color:white;text-align:center'
+  root.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;width:min(220px,72%);max-height:calc(100% - 24px);overflow:auto;color:white;text-align:center;pointer-events:auto'
   root.hidden = true
   const qr = document.createElement('div')
   qr.dataset.bindingQr = ''

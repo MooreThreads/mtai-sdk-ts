@@ -18,7 +18,7 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   const logger = hooks.logger.push((_, ...args) => _('[dh2d]', ...args))
   const scope = abortable(), evt = events<DH2DSessionEvents>()
   const container = document.createElement('div'); container.id = 'mt_dh2d_container'
-  container.style.cssText = 'width:100%;height:100%;position:relative'; parent.appendChild(container)
+  container.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:2;pointer-events:none'; parent.appendChild(container)
   const binding = resolved.voiceClient.wechatPluginEndpoint
     ? createConversationBinding(resolved.voiceClient.wechatPluginEndpoint, container, logger) : undefined
   let closed = false, terminated = false, connection: VoiceClientConnection | undefined, retirement: Promise<void> | undefined
