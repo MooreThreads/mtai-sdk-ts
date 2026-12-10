@@ -96,3 +96,34 @@ it.each(['record', 'throw'])('diagnostics %s preserve cleanup before healthy sub
   expect(f.submitted).toHaveBeenCalledTimes(1); expect(f.failed).not.toHaveBeenCalled()
   await receiver.close()
 })
+
+it('retireOverdue releases due v3 pictures unseen without GPU submission and preserves future pictures', async () => {
+  const submitted = jest.fn(), retiredUnseen = jest.fn(), failed = jest.fn(), submit = jest.fn()
+  const receiver = new TextureReceiver(target, layouts, { submit }, { submitted, retiredUnseen, failed }, undefined, 3)
+  boot(receiver)
+  const makeImport = () => {
+    const release = jest.fn()
+    const frame = { displayWidth: 4, displayHeight: 3, close: jest.fn() } as unknown as VideoFrame
+    return { imported: { getVideoFrame: () => frame, release } as ImportedVideo, release }
+  }
+  const first = makeImport(), second = makeImport(), third = makeImport()
+  receiver.receive(first.imported, { identity: { ...target, allocation: 7n, sequence: 1n }, rowOrigin: 1, samplePosition: 100n })
+  receiver.receive(second.imported, { identity: { ...target, allocation: 8n, sequence: 2n }, rowOrigin: 1, samplePosition: 200n })
+  receiver.retireOverdue(150n)
+  expect(first.release).toHaveBeenCalledTimes(1)
+  expect(second.release).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+  expect(submitted).not.toHaveBeenCalled()
+  expect(retiredUnseen).toEqual(expect.any(Function))
+  expect(retiredUnseen).toHaveBeenCalledTimes(1)
+  expect(retiredUnseen).toHaveBeenCalledWith({ ...target, allocation: 7n, sequence: 1n })
+  // Allocation 7n is reusable again once retired unseen; future picture 200n draws on refresh once visible.
+  receiver.receive(third.imported, { identity: { ...target, allocation: 7n, sequence: 3n }, rowOrigin: 1, samplePosition: 300n })
+  receiver.refresh(250n)
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(submitted).toHaveBeenCalledWith({ ...target, allocation: 8n, sequence: 2n })
+  expect(third.release).not.toHaveBeenCalled()
+  await receiver.close()
+  expect(third.release).toHaveBeenCalledTimes(1)
+  expect(failed).not.toHaveBeenCalled()
+})

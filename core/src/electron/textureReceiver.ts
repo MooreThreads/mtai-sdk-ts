@@ -86,6 +86,18 @@ export class TextureReceiver {
     this.submit(imported, message, this.layouts.get(message.identity.allocation)!, false)
   }
 
+  /** Called when no display refresh is running (e.g. hidden/minimized window)
+   * to return due allocations without drawing them to the cover. */
+  retireOverdue(outputSample: bigint): void {
+    if (this.closed || !this.healthy) return
+    for (const picture of [...this.ready.values()]) {
+      if (picture.position > outputSample) continue
+      this.ready.delete(picture.message.identity.allocation)
+      if (picture.position > this.displayedPosition) this.displayedPosition = picture.position
+      if (!this.releaseUnseen(picture.imported, picture.message.identity)) return
+    }
+  }
+
   private releaseUnseen(imported: ImportedVideo, identity?: TextureIdentity): boolean {
     try { imported.release() }
     catch (caught) {
