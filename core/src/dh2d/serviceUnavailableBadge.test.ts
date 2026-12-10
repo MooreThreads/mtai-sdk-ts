@@ -22,10 +22,12 @@ test('the service badge is a removable, non-interactive status over the existing
     }
 })
 
-test('voiceNoticeMessage maps ttsUnavailable and respects precedence', () => {
+test('voiceNoticeMessage maps ttsUnavailable and mediaUnavailable and respects precedence', () => {
+    expect(voiceNoticeMessage(undefined, undefined, false, false, false, true)).toBe('服务暂不可用，正在加紧修复')
+    expect(voiceNoticeMessage(undefined, undefined, true, false, false, true)).toBe('无法收到唤醒事件，请重启设备。')
     expect(voiceNoticeMessage(undefined, undefined, false, false, true)).toBe('语音合成服务暂不可用，请稍后重试。')
     expect(voiceNoticeMessage(undefined, undefined, true, false, true)).toBe('语音合成服务暂不可用，请稍后重试。')
     expect(voiceNoticeMessage(undefined, undefined, false, true, true)).toBe('语音识别服务暂不可用，请稍后重试。')
     expect(voiceNoticeMessage(undefined, 'permission_denied', false, false, true)).toBe('无法访问麦克风，请检查麦克风权限')
-    expect(voiceNoticeMessage('service_fault', undefined, false, false, true)).toBe('服务暂不可用，正在加紧修复')
+    expect(voiceNoticeMessage('service_fault', undefined, false, false, true, true)).toBe('服务暂不可用，正在加紧修复')
 })

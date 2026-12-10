@@ -28,14 +28,11 @@ test('Avatar mounts presentation only, replays status and remounts without dispo
   const first = render(createElement(Avatar, { session, onStatusChange: status }))
   expect(document.querySelector(mountAvatar.mock.calls[0][0])).not.toBeNull();expect(status).toHaveBeenCalledWith('loading')
   publish('failed')
-  expect(document.querySelector('[role="alert"]')?.textContent).toBe('Avatar media unavailable')
-  const retry = document.querySelector('button')!
-  expect(retry.textContent).toBe('Retry avatar')
-  act(() => retry.click())
-  expect(attachMedia).toHaveBeenCalledTimes(1)
+  // Avatar media failure uses the unified session error banner without an inline alert bar or Retry button.
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  expect(document.querySelector('button')).toBeNull()
   expect(status).toHaveBeenLastCalledWith('failed')
   publish('loading')
-  expect(document.querySelector('button')).toBeNull()
   publish('ready')
   expect(document.querySelector('[role="alert"]')).toBeNull()
   expect(status).toHaveBeenLastCalledWith('ready')

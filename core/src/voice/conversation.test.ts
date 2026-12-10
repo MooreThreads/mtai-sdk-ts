@@ -539,6 +539,79 @@ describe('device-change avatar recovery', () => {
     expect(f.ws.close).not.toHaveBeenCalled()
     await f.connection.close()
   })
+
+  test('direct output sink switch recovers even if an earlier devicechange retry fails mid-handoff', async () => {
+    const f = fixture()
+    const first = await f.connected()
+    f.host.frame(first, 1, 'A0')
+    // Early devicechange triggers a retry while PipeWire is still switching sinks.
+    deviceChange()
+    const secondRequested = f.host.nextAttach.promise
+    f.host.listener?.({ type: 'failed', generation: first.generation, error: new Error('PipeWire output failed: EIO') })
+    const second = await secondRequested
+    // While the replacement is still attaching, the host confirms the new default sink.
+    f.connection.observeAudioOutputLifecycle('switched')
+    // The premature replacement fails 41ms later; the unconsumed output switch must drive one more attach.
+    const thirdRequested = f.host.nextAttach.promise
+    f.host.listener?.({ type: 'failed', generation: second.generation, error: new Error('connect PipeWire output: ENODEV') })
+    const third = await thirdRequested
+    expect(third.generation).not.toBe(second.generation)
+    f.host.accept(third)
+    f.host.frame(third, 1, 'A0')
+    expect(f.connection.mediaStatus).toBe('ready')
+    expect(f.output('session.start')).toHaveLength(1)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    await f.connection.close()
+  })
+
+  test.each(['before', 'after'])('direct output sink switch %s failure recovers without losing the voice socket', async order => {
+    const f = fixture()
+    const first = await f.connected()
+    f.host.frame(first, 1, 'A0')
+    if (order === 'before') {
+      f.connection.observeAudioOutputLifecycle('switched')
+      await Promise.resolve()
+      // A direct switch while media is healthy does not tear down a working attachment.
+      expect(f.host.stops).toEqual([])
+      expect(f.connection.mediaStatus).toBe('ready')
+    }
+    const requested = f.host.nextAttach.promise
+    f.host.listener?.({ type: 'failed', generation: first.generation, error: new Error('PipeWire output failed: EIO') })
+    expect(f.connection.mediaStatus).toBe('failed')
+    if (order === 'after') f.connection.observeAudioOutputLifecycle('switched')
+    const replacement = await requested
+    f.host.accept(replacement)
+    f.host.frame(replacement, 1, 'A0')
+    expect(f.connection.mediaStatus).toBe('ready')
+    expect(f.output('session.start')).toHaveLength(1)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    await f.connection.close()
+  })
+
+  test('output lost then ready resets a healthy attachment and reconciles a second outage during reset', async () => {
+    const f = fixture()
+    const first = await f.connected()
+    f.host.frame(first, 1, 'A0')
+    const secondRequested = f.host.nextAttach.promise
+    f.connection.observeAudioOutputLifecycle('ready')
+    expect(f.host.stops).toEqual([])
+    f.connection.observeAudioOutputLifecycle('lost')
+    expect(f.host.stops).toEqual([])
+    f.connection.observeAudioOutputLifecycle('ready')
+    const second = await secondRequested
+    // A second lost -> ready during the first reset reconciles after it settles.
+    f.connection.observeAudioOutputLifecycle('lost')
+    f.connection.observeAudioOutputLifecycle('ready')
+    const thirdRequested = f.host.nextAttach.promise
+    f.host.accept(second)
+    const third = await thirdRequested
+    f.host.accept(third)
+    f.host.frame(third, 1, 'A0')
+    expect(f.connection.mediaStatus).toBe('ready')
+    expect(f.output('session.start')).toHaveLength(1)
+    expect(f.ws.close).not.toHaveBeenCalled()
+    await f.connection.close()
+  })
 })
 
 test('successful client reprepare recovers failed avatar without admitting capture or replacing the socket', async () => {
@@ -560,12 +633,9 @@ test('successful client reprepare recovers failed avatar without admitting captu
   expect(f.connection.mediaStatus).toBe('ready')
   f.host.frame(first, 3, 'B1')
   expect(f.connection.mediaStatus).toBe('failed')
-  // The initial preparation happened on this generation and is an opportunity
-  // to recover it. Finish that retry before testing a later client reprepare.
-  const second = await f.host.nextAttach.promise
-  f.host.accept(second)
-  f.host.frame(second, 1, 'A0')
-  f.host.frame(second, 3, 'B1')
+  // Initial healthy preparation must not trigger a stale retry on a later failure.
+  await Promise.resolve()
+  expect(f.host.targets).toHaveLength(1)
   const requested = f.host.nextAttach.promise
   const preparedAgain = f.ws.next('audio.input.ready')
   f.ws.message({ type: 'audio.input.prepare', ...id, source_revision: 2 })

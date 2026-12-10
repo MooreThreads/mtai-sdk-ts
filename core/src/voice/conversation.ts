@@ -1,6 +1,6 @@
 import { events, notifySubscriber } from '../events'
 import type { DHInputMessage, DHOutputMessage, Logger } from '../types'
-import type { DH2DVoiceClientConfig } from '../dh2d/types'
+import type { AudioOutputLifecycleEdge, DH2DVoiceClientConfig } from '../dh2d/types'
 import { createVoiceMessageAdapter, PROTOCOL_VERSION } from './adapter'
 import { createVoiceInputControl } from './inputControl'
 import { createVoiceMicrophone, type VoiceMicrophone } from './microphone'
@@ -88,8 +88,11 @@ export function createConversationConnection(options: ConversationOptions) {
   let retirement: Promise<void> | undefined
   let mediaTransition: Promise<void> = Promise.resolve()
   let mediaRevision = 0
-  let recoveryEdge = false
-  let recoveryRequested: AvatarAttachment | undefined
+  let recoveryRevision = 0
+  let attachedRecoveryRevision = 0
+  let recoveryScheduledFor: AvatarAttachment | undefined
+  let outputLost = false
+  let pendingOutputReset = false
   const stops = new Set<Promise<void>>()
   const outbound: (string | Uint8Array)[] = []
   const accepted = new Set<string>(), reported = new Set<string>()
@@ -112,7 +115,7 @@ export function createConversationConnection(options: ConversationOptions) {
   }
   const adapter = createVoiceMessageAdapter({ sessionId, onClientSend: frame => sendFrame(JSON.stringify(frame)) })
   const input = createVoiceInputControl({ sessionId,
-    onPrepared: observeRecoveryEdge,
+    onPrepared: () => observeRecoverySignal(true),
     send: frame => sendFrame(frame instanceof Uint8Array ? frame : JSON.stringify(frame)),
     create: (onPcm, onLost) => {
     if (options.microphoneFactory) return options.microphoneFactory(onPcm, onLost)
@@ -138,14 +141,19 @@ export function createConversationConnection(options: ConversationOptions) {
   function offMediaStatus(handler?: (status: AvatarStatus) => void) {
     mediaStatusListeners = handler ? mediaStatusListeners.filter(listener => listener !== handler) : []
   }
+  function markMediaReady() {
+    if (mediaStatus !== 'ready') attachedRecoveryRevision = recoveryRevision
+    setMediaStatus('ready')
+  }
   function logMediaFailure(generation: string, origin: 'host-event' | 'attach' | 'sequence-gap' | 'stop',
     error?: unknown, sequence?: bigint) {
     try {
       const message = error instanceof Error ? error.message : ''
-      const cause = message.startsWith('PipeWire ') ? 'pipewire-output'
+      const cause = message.startsWith('PipeWire ') || message.includes('PipeWire') ? 'pipewire-output'
         : message === 'avatar WebGL context lost' ? 'webgl-context-lost'
         : message.startsWith('connect local media:') ? 'local-media-connect'
         : message === 'avatar renderer unavailable' || message === 'avatar renderer retired' ? 'renderer-unavailable'
+        : message.startsWith('producer detached:') || message === 'producer disconnected before EOS' ? 'producer-disconnected'
         : error instanceof Error ? 'error' : 'unknown'
       const detail = sequence === undefined ? { cause }
         : { expectedSequence: (lastSequence + 1n).toString(), observedSequence: sequence.toString() }
@@ -162,17 +170,40 @@ export function createConversationConnection(options: ConversationOptions) {
     setMediaStatus('failed')
     if (revision === mediaRevision) recoverFailedMedia()
   }
-  function observeRecoveryEdge() {
-    if (disposed || !target) return
-    recoveryEdge = true
+  function observeRecoverySignal(onlyWhenFailed = false) {
+    if (disposed) return
+    if (onlyWhenFailed && mediaStatus !== 'failed') return
+    ++recoveryRevision
     recoverFailedMedia()
   }
+  const observeDeviceChange = () => observeRecoverySignal()
+  function observeAudioOutputLifecycle(edge: AudioOutputLifecycleEdge) {
+    if (disposed) return
+    if (edge === 'lost') {
+      pendingOutputReset = false
+      outputLost = protocolConfirmed
+      return
+    }
+    const wasLost = outputLost
+    outputLost = false
+    ++recoveryRevision
+    if (mediaStatus === 'failed') {
+      recoverFailedMedia()
+      return
+    }
+    if (edge === 'ready' && wasLost && protocolConfirmed) {
+      if (playbackReset) pendingOutputReset = true
+      else void resetAvatarPlayback().catch(() => {})
+    }
+  }
   function recoverFailedMedia() {
-    if (disposed || !target || mediaStatus !== 'failed' || !recoveryEdge || recoveryRequested === target) return
-    // Keep one opportunity for this attachment, including an edge that
-    // precedes its failure. A replacement starts with no inherited edge.
-    recoveryRequested = target
-    recoveryEdge = false
+    if (disposed || !target || mediaStatus !== 'failed'
+        || recoveryRevision <= attachedRecoveryRevision
+        || recoveryScheduledFor === target) return
+    // Serialize replacement through attachMedia so retirement joins before
+    // the next attachment opens. Newer signals arriving during retirement or
+    // attach keep advancing recoveryRevision rather than being dropped.
+    recoveryScheduledFor = target
     void attachMedia()
   }
   function stopMedia(request: Parameters<AvatarMediaHost['stop']>[0]) {
@@ -202,11 +233,11 @@ export function createConversationConnection(options: ConversationOptions) {
     if (event.type === 'contextRestored') {
       try { options.logger.log('Avatar WebGL context restored', { generation: event.generation }) }
       catch { /* diagnostic sinks cannot interrupt recovery */ }
-      if (target?.generation === event.generation) observeRecoveryEdge()
+      if (target?.generation === event.generation) observeRecoverySignal()
       return
     }
     if (!mediaHealthy) return
-    if (event.type === 'pictureApplied') { setMediaStatus('ready'); return }
+    if (event.type === 'pictureApplied') { markMediaReady(); return }
     if (event.sequence <= lastSequence) return
     if (event.sequence !== lastSequence + 1n) { mediaFailed(event.generation, 'sequence-gap', undefined, event.sequence); return }
     lastSequence = event.sequence
@@ -216,15 +247,29 @@ export function createConversationConnection(options: ConversationOptions) {
     if (endedTurnId !== undefined) acknowledge(endedTurnId, true)
     if (!disposed && observedTurnId !== undefined) adapter.observeAvatarTurn(observedTurnId)
     if (disposed || target?.generation !== event.generation || !mediaHealthy) return
-    setMediaStatus('ready')
+    markMediaReady()
   }
   const unsubscribeMedia = options.mediaHost.subscribe(observeMedia)
   const mediaDevices = globalThis.navigator?.mediaDevices
-  mediaDevices?.addEventListener('devicechange', observeRecoveryEdge)
+  mediaDevices?.addEventListener('devicechange', observeDeviceChange)
 
   function attachMedia(): Promise<void> {
     const revision = ++mediaRevision
-    const operation = mediaTransition.then(async () => {
+    const superseded = mediaTransition
+    const failedOld = target && !mediaHealthy ? target : undefined
+    let cancelFailed: Promise<void> | undefined
+    if (failedOld) {
+      target = undefined // fence callbacks before asynchronous retirement
+      cancelFailed = stopMedia({ generation: failedOld.generation, reason: 'detach' })
+      void cancelFailed.catch(() => {})
+    }
+    const barrier = cancelFailed
+      ? Promise.allSettled([cancelFailed, superseded]).then(results => {
+        const rejected = results.find(result => result.status === 'rejected')
+        if (rejected?.status === 'rejected') throw rejected.reason
+      })
+      : superseded
+    const operation = barrier.then(async () => {
       if (disposed || revision !== mediaRevision || canonical === undefined) return
       if (!target || !mediaHealthy) {
         if (target) {
@@ -241,8 +286,8 @@ export function createConversationConnection(options: ConversationOptions) {
         const next: AvatarAttachment = { conversationSessionId: sessionId, dh2dSessionId: canonical, avatarId: options.videoId,
           generation: identity, attachment: identity, localMediaVersion }
         target = next
-        recoveryRequested = undefined
-        recoveryEdge = false
+        recoveryScheduledFor = undefined
+        attachedRecoveryRevision = recoveryRevision
         lastSequence = 0n
         // Acceptance can emit sequence 1 before the await continuation.
         // The captured target already fences that healthy observation.
@@ -302,7 +347,16 @@ export function createConversationConnection(options: ConversationOptions) {
       if (disposed) return false
       await attachMedia()
       return !disposed && !!target && mediaHealthy
-    }).finally(() => { playbackReset = undefined })
+    }).finally(() => {
+      playbackReset = undefined
+      if (pendingOutputReset && !disposed && protocolConfirmed) {
+        pendingOutputReset = false
+        if (mediaStatus === 'failed') recoverFailedMedia()
+        else void resetAvatarPlayback().catch(() => {})
+      } else {
+        pendingOutputReset = false
+      }
+    })
     return playbackReset
   }
 
@@ -467,7 +521,7 @@ export function createConversationConnection(options: ConversationOptions) {
     retirement = (async () => {
       const results = await Promise.allSettled([
         Promise.resolve().then(unsubscribeMedia),
-        Promise.resolve().then(() => mediaDevices?.removeEventListener('devicechange', observeRecoveryEdge)),
+        Promise.resolve().then(() => mediaDevices?.removeEventListener('devicechange', observeDeviceChange)),
         Promise.resolve().then(() => ws.close()),
         Promise.resolve().then(() => ownedBinding?.dispose()),
         Promise.resolve().then(() => input.dispose()),
@@ -485,7 +539,7 @@ export function createConversationConnection(options: ConversationOptions) {
   }
 
   return {
-    ws, voice: adapter, ready, failure, attachMedia, detachMedia, close, resetAvatarPlayback,
+    ws, voice: adapter, ready, failure, attachMedia, detachMedia, close, resetAvatarPlayback, observeAudioOutputLifecycle,
     onSnapshot: snapshots.subscribe,
     get sessionId() { return canonical ?? '' },
     get connected() { return protocolConfirmed && !disposed },

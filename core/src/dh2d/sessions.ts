@@ -34,9 +34,10 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   function refreshNotice(current?: VoiceClientConnection) {
     const state = current?.voice.serviceState()
     const snapshot = snapshots.value?.state
-    const next = voiceNoticeMessage(state?.status === 'unavailable' ? state.reason : undefined,
-      current?.voice.audioInputError(), Boolean(snapshot?.audio_input.wake_hint),
-      snapshot?.asr_error === 'provider_failure', snapshot?.tts_error === 'provider_failure')
+    const next = current ? voiceNoticeMessage(state?.status === 'unavailable' ? state.reason : undefined,
+      current.voice.audioInputError(), Boolean(snapshot?.audio_input.wake_hint),
+      snapshot?.asr_error === 'provider_failure', snapshot?.tts_error === 'provider_failure',
+      mediaStatus === 'failed') : undefined
     if (next === notice) return
     notice = next
     badge?.remove()
@@ -45,7 +46,12 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   }
   let selectedId = resolved.sessionId
   const setStatus = (next: DH2DSession['status']) => { status = next; if (next !== 'connected') latestVoiceStatus = undefined; evt.emit('statuschange', next) }
-  const setMedia = (next: AvatarStatus) => { if (mediaStatus === next) return; mediaStatus = next; evt.emit('mediaStatus', next) }
+  const setMedia = (next: AvatarStatus) => {
+    if (mediaStatus === next) return
+    mediaStatus = next
+    refreshNotice(connection)
+    evt.emit('mediaStatus', next)
+  }
   const on: typeof evt.on = (event, handler) => {
     if (event === 'snapshot') return snapshots.subscribe(handler as (value: VoiceSessionSnapshot | undefined) => void)
     const off = evt.on(event, handler)
@@ -64,6 +70,10 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
       const current = connection
       const result = await current.resetAvatarPlayback()
       return result && !closed && connection === current && status === 'connected'
+    },
+    observeAudioOutputLifecycle(edge) {
+      if (closed || !connection) return
+      connection.observeAudioOutputLifecycle(edge)
     },
     async send(message) {
       if (closed || terminated) throw new Error('Trying to send message after session is closed')

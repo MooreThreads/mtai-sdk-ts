@@ -114,6 +114,8 @@ export type ResolvedDH2DSessionConfig = Required<Omit<DH2DSessionConfig, 'voiceC
   voiceClient?: DH2DVoiceClientConfig,
 }
 
+export type AudioOutputLifecycleEdge = 'lost' | 'ready' | 'switched'
+
 export type DH2DSessionEvents = DHConnectionEvents & {
   mediaStatus: AvatarStatus
   snapshot: VoiceSessionSnapshot | undefined
@@ -149,6 +151,7 @@ export type DH2DSession = EventSource<DH2DSessionEvents> & {
   readonly serviceNegotiated: boolean | undefined
   readonly transportOpen: boolean
   resetAvatarPlayback(): Promise<boolean>
+  observeAudioOutputLifecycle(edge: AudioOutputLifecycleEdge): void
   attachMedia(): Promise<void>
   detachMedia(): Promise<void>
   /** SDK presentation entry; no native media ownership in the view. */
