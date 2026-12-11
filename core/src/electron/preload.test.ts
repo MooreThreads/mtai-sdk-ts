@@ -416,3 +416,85 @@ it('clears anchor across retire with in-flight position and adopts new sampleRat
   await f.bridge.dispose()
  } finally { raf.restore() }
 })
+
+it('retires overdue v3 pictures unseen when main window reports hidden even if document.hidden stays false, and resumes rAF when visible', async () => {
+ const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+ const raf = mockRaf()
+ Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+ try {
+  const f = fixture()
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.release.mockClear(); submit.mockClear(); f.messages.length = 0
+
+  // Buffer two pictures while visible (rAF paused by compositor before minimize).
+  await f.receive(1n, 'g', 7n, 100n)
+  await f.receive(2n, 'g', 8n, 200n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 150n, valid: true })
+  expect(f.messages).toEqual([])
+
+  // Main window minimizes while document.hidden remains false: overdue picture 1 retires immediately.
+  f.handlers.get(avatarChannels.visibility)!(null, { hidden: true })
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.unseen, { identity: { ...target, allocation: 7n, sequence: 1n } }]])
+
+  // Advancing position while minimized retires picture 2 unseen without rAF.
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 200n, valid: true })
+  expect(f.release).toHaveBeenCalledTimes(2)
+  expect(f.messages[1]).toEqual([avatarChannels.unseen, { identity: { ...target, allocation: 8n, sequence: 2n } }])
+
+  // Already-overdue picture arriving while minimized retires immediately without rAF.
+  await f.receive(3n, 'g', 7n, 180n)
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(3)
+  expect(f.messages[2]).toEqual([avatarChannels.unseen, { identity: { ...target, allocation: 7n, sequence: 3n } }])
+
+  // Window restores: new due picture is held for rAF and submitted normally.
+  f.handlers.get(avatarChannels.visibility)!(null, { hidden: false })
+  await f.receive(4n, 'g', 8n, 260n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 260n, valid: true })
+  expect(f.release).toHaveBeenCalledTimes(3)
+  expect(submit).not.toHaveBeenCalled()
+
+  raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages[3]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 8n, sequence: 4n }, ok: true }])
+
+  await f.bridge.dispose()
+  expect(f.handlers.size).toBe(0)
+ } finally {
+  raf.restore()
+  if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
+  else delete (document as any).hidden
+ }
+})
+
+it('preserves main-window hidden state sent before prepare and retires using raw confirmed samplePosition', async () => {
+ const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.visibility)!(null, { hidden: true })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.release.mockClear(); submit.mockClear(); f.messages.length = 0
+
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, observedNs: 1_000_000_000n, valid: true })
+  nowNs = 1_100_000_000n
+  await f.receive(1n, 'g', 7n, 1500n)
+  expect(f.release).not.toHaveBeenCalled()
+
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1500n, observedNs: 1_160_000_000n, valid: true })
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.unseen, { identity: { ...target, allocation: 7n, sequence: 1n } }]])
+  await f.bridge.dispose()
+ } finally {
+  raf.restore()
+  if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
+  else delete (document as any).hidden
+ }
+})

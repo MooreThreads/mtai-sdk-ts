@@ -10,7 +10,7 @@ import { WebGLCover } from './webglCover'
 /** SDK-owned channels, not an unrestricted page-to-native API. */
 export const avatarChannels = Object.freeze({ bridgeChallenge: 'mtai:avatar:bridge-challenge', bridgeReady: 'mtai:avatar:bridge-ready', prepare: 'mtai:avatar:prepare', retire: 'mtai:avatar:retire',
   prepared: 'mtai:avatar:prepared', disposed: 'mtai:avatar:disposed', accepted: 'mtai:avatar:accepted', retired: 'mtai:avatar:retired', submitted: 'mtai:avatar:submitted', failed: 'mtai:avatar:failed',
-  unseen: 'mtai:avatar:unseen', position: 'mtai:avatar:position', contextRestored: 'mtai:avatar:context-restored' })
+  unseen: 'mtai:avatar:unseen', position: 'mtai:avatar:position', visibility: 'mtai:avatar:visibility', contextRestored: 'mtai:avatar:context-restored' })
 export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout], version?: 2 | 3 }
 export interface PreloadPorts {
   diagnostics?: TextureDiagnosticObserver
@@ -111,7 +111,14 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
   let refreshId: number | undefined, positionAnchor: PositionAnchor | undefined
-  const isHidden = () => typeof document !== 'undefined' && document.hidden === true
+  let windowHidden = false
+  const isHidden = () => (typeof document !== 'undefined' && document.hidden === true) || windowHidden
+  const visibility = (_event: unknown, value: { hidden?: boolean }) => {
+    windowHidden = value?.hidden === true
+    if (windowHidden && prepared?.version === 3 && positionAnchor !== undefined && receiver && !disposed && !retirement) {
+      receiver.retireOverdue(positionAnchor.samplePosition)
+    }
+  }
   const refresh = () => {
     refreshId = undefined
     if (!receiver || disposed || retirement) return
@@ -192,6 +199,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     void closeReceiver().then(() => ports.ipc.send(avatarChannels.retired, { target })).catch(error => fail(error, true))
   }
   ports.ipc.on(avatarChannels.position, position)
+  ports.ipc.on(avatarChannels.visibility, visibility)
   ports.ipc.on(avatarChannels.prepare, prepare); ports.ipc.on(avatarChannels.retire, retire)
   ports.sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, message) => {
     if (message.identity.sequence !== 0n) textureDiagnostic(diagnostics, 'receiver.entry', message.identity)
@@ -222,6 +230,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
       ports.ipc.removeListener(avatarChannels.position, position)
+      ports.ipc.removeListener(avatarChannels.visibility, visibility)
       ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
       await closeReceiver(); cover.dispose()
     },

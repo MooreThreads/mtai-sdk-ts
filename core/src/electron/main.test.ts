@@ -265,3 +265,113 @@ it('forwards v3 timeline position observedNs over IPC to the renderer window', a
  ])
  await host.dispose()
 })
+
+it('forwards BrowserWindow visibility transitions, syncs initial state on prepare/bridgeReady, and removes listeners on dispose', async () => {
+ let minimized = true, visible = true
+ const ipcHandlers = new Map<string, Function>()
+ const webHandlers = new Map<string, Function>()
+ const winHandlers = new Map<string, Function>()
+ const sent: Array<[string, unknown]> = []
+ const contents = {
+  mainFrame: {},
+  send: jest.fn((channel: string, payload: unknown) => { sent.push([channel, payload]) }),
+  on: (name: string, listener: Function) => { webHandlers.set(name, listener) },
+  removeListener: (name: string) => { webHandlers.delete(name) },
+ }
+ const window: AvatarWindow = {
+  webContents: contents,
+  on: (name, listener) => { winHandlers.set(name, listener) },
+  removeListener: name => { winHandlers.delete(name) },
+  isDestroyed: () => false,
+  isMinimized: () => minimized,
+  isVisible: () => visible,
+ }
+ let receive!: (event: ConnectionEvent) => void
+ const connection = { retainAllocation: () => ({ fd: 43, close: jest.fn() }), acceptLayout: jest.fn(), sendControl: jest.fn(), close: jest.fn(async () => {}) }
+ const playback = { submitEligible: jest.fn(), stop: jest.fn(async () => {}), end: jest.fn(), close: jest.fn(async () => {}) }
+ const native: AvatarNative = {
+  createConnection: (_path, _wire, callback) => { receive = callback; return connection },
+  createPlayback: () => playback,
+  monotonicNs: () => 123n,
+ }
+ const ports: MainPorts = {
+  ipcMain: {
+   handle: jest.fn(),
+   removeHandler: jest.fn(),
+   on: (channel, handler) => { ipcHandlers.set(channel, handler) },
+   removeListener: channel => { ipcHandlers.delete(channel) },
+  },
+  sharedTexture: { importSharedTexture: options => ({ release: () => options.allReferencesReleased() }), sendSharedTexture: jest.fn(async () => {}) },
+ }
+ const host = installAvatarHost(window, { socketPath: '/trusted', nativeAddonPath: '/unused' }, ports, native)
+ const visibilitySent = () => sent.filter(([ch]) => ch === avatarChannels.visibility).map(([, payload]) => payload)
+
+ // Initial attach while window is already minimized sends { hidden: true } before prepare.
+ const attaching = host.attach(attachment)
+ await tick()
+ receive({ type: 'layout', wire: encodeLocalMedia(layout), fd: 42 })
+ receive({ type: 'layout', wire: encodeLocalMedia({ ...layout, allocation: 8n }), fd: 44 })
+ await tick()
+ const visIdx = sent.findIndex(([ch]) => ch === avatarChannels.visibility)
+ const prepIdx = sent.findIndex(([ch]) => ch === avatarChannels.prepare)
+ expect(visIdx).toBeGreaterThanOrEqual(0)
+ expect(visIdx).toBeLessThan(prepIdx)
+ expect(visibilitySent()).toEqual([{ hidden: true }])
+
+ // Spurious focus while still minimized does not report visible.
+ winHandlers.get('focus')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }])
+
+ // Restore clears hidden once; subsequent focus/enter-full-screen deduplicate.
+ minimized = false
+ winHandlers.get('restore')!()
+ winHandlers.get('focus')!()
+ winHandlers.get('enter-full-screen')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }, { hidden: false }])
+
+ // Out-of-order minimize while already restored does not report hidden.
+ winHandlers.get('minimize')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }, { hidden: false }])
+
+ // Genuine minimize reports hidden; restore while still invisible stays hidden until show.
+ minimized = true
+ winHandlers.get('minimize')!()
+ minimized = false; visible = false
+ winHandlers.get('restore')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }, { hidden: false }, { hidden: true }])
+ visible = true
+ winHandlers.get('show')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }, { hidden: false }, { hidden: true }, { hidden: false }])
+
+ // Hide reports hidden; new document bridgeReady re-syncs current hidden state.
+ visible = false
+ winHandlers.get('hide')!()
+ expect(visibilitySent()).toEqual([{ hidden: true }, { hidden: false }, { hidden: true }, { hidden: false }, { hidden: true }])
+
+ const failure = expect(attaching).rejects.toThrow()
+ webHandlers.get('did-start-navigation')!(null, 'file:///next', false, true)
+ await failure
+ webHandlers.get('dom-ready')!()
+ const token = sent.find(([ch]) => ch === avatarChannels.bridgeChallenge)![1]
+ ipcHandlers.get(avatarChannels.bridgeReady)!({ sender: contents, senderFrame: contents.mainFrame }, token)
+ expect(visibilitySent()).toEqual([
+  { hidden: true }, { hidden: false }, { hidden: true }, { hidden: false }, { hidden: true }, { hidden: true },
+ ])
+
+ await host.dispose()
+ expect(winHandlers.size).toBe(0)
+ expect(webHandlers.size).toBe(0)
+})
+
+it('falls back to event direction when AvatarWindow omits isMinimized and isVisible', async () => {
+ const f = fixture()
+ f.windowHandlers.get('minimize')!()
+ f.windowHandlers.get('hide')!()
+ f.windowHandlers.get('restore')!()
+ f.windowHandlers.get('show')!()
+ expect(f.sent.filter(([ch]) => ch === avatarChannels.visibility)).toEqual([
+  [avatarChannels.visibility, { hidden: true }],
+  [avatarChannels.visibility, { hidden: false }],
+ ])
+ await f.host.dispose()
+})

@@ -14,6 +14,9 @@ export interface AvatarWindow {
     on(name: string, listener: (...args: any[]) => void): void, removeListener(name: string, listener: (...args: any[]) => void): void }
   on(name: string, listener: (...args: any[]) => void): void
   removeListener(name: string, listener: (...args: any[]) => void): void
+  isDestroyed?(): boolean
+  isMinimized?(): boolean
+  isVisible?(): boolean
 }
 export interface MainPorts {
   ipcMain: { on(channel: string, listener: (event: MainEvent, payload: any) => void): void,
@@ -87,10 +90,42 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     return attempt
   }
   const gone = () => { pendingRevision = undefined; documentFailed = true; unavailable = true; documentReady.reject(new Error('avatar renderer unavailable')); retired?.resolve(); fail(new Error('avatar renderer retired')) }
+  const readWindowHidden = (fallback: boolean) => {
+    if (destinationDestroyed || window.isDestroyed?.()) return true
+    const minimized = typeof window.isMinimized === 'function' ? window.isMinimized() : undefined
+    const visible = typeof window.isVisible === 'function' ? window.isVisible() : undefined
+    if (minimized !== undefined || visible !== undefined) return Boolean(minimized) || visible === false
+    return fallback
+  }
+  let windowHidden = readWindowHidden(false)
+  const sendWindowVisibility = () => {
+    if (disposed || destinationDestroyed || unavailable || navigatingDocument || documentFailed || window.isDestroyed?.()) return
+    try { window.webContents.send(avatarChannels.visibility, { hidden: windowHidden }) }
+    catch (error) { console.error('SDK avatar visibility transport failed', error) }
+  }
+  const syncWindowVisibility = (fallback: boolean) => {
+    const nextHidden = readWindowHidden(fallback)
+    if (nextHidden === windowHidden) return
+    windowHidden = nextHidden
+    sendWindowVisibility()
+  }
+  const onWindowHidden = () => syncWindowVisibility(true)
+  const onWindowShown = () => syncWindowVisibility(false)
+  const windowVisibilityEvents = [
+    ['minimize', onWindowHidden],
+    ['hide', onWindowHidden],
+    ['restore', onWindowShown],
+    ['show', onWindowShown],
+    ['maximize', onWindowShown],
+    ['focus', onWindowShown],
+    ['enter-full-screen', onWindowShown],
+  ] as const
   const bridgeReady = (event: MainEvent, token?: string) => {
     if (!trusted(event) || documentFailed || navigatingDocument || destinationDestroyed) return
     if (bridgeChallenge !== undefined && token !== bridgeChallenge) return
     unavailable = false; documentReady.resolve()
+    windowHidden = readWindowHidden(windowHidden)
+    sendWindowVisibility()
   }
   const committed = () => {
     navigatingDocument = false
@@ -125,6 +160,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   window.webContents.on('did-start-navigation', navigating); window.webContents.on('dom-ready', committed)
   window.webContents.on('render-process-gone', gone); window.webContents.on('preload-error', gone)
   window.on('closed', destroyed); ports.app?.on('child-process-gone', gpuGone)
+  for (const [event, handler] of windowVisibilityEvents) window.on(event, handler)
   const control = async (event: MainEvent, value: { operation: string, target?: AvatarAttachment, request?: Parameters<AvatarMediaHost['stop']>[0] }) => {
     if (!trusted(event)) throw new Error('avatar control sender rejected')
     if (value?.operation === 'attach' && value.target && typeof value.target.conversationSessionId === 'string'
@@ -147,6 +183,7 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
     window.webContents.removeListener('did-start-navigation', navigating); window.webContents.removeListener('dom-ready', committed)
     window.webContents.removeListener('render-process-gone', gone); window.webContents.removeListener('preload-error', gone)
     window.removeListener('closed', destroyed); ports.app?.removeListener('child-process-gone', gpuGone); listeners.clear()
+    for (const [event, handler] of windowVisibilityEvents) window.removeListener(event, handler)
   }
   const host: AvatarMediaHost = {
     async attach(attachment: AvatarAttachment) {
@@ -165,6 +202,8 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
           prepared = wait()
           await Promise.race([documentReady.promise, prepared.promise])
           if (unavailable) throw new Error('avatar renderer unavailable')
+          windowHidden = readWindowHidden(windowHidden)
+          sendWindowVisibility()
           window.webContents.send(avatarChannels.prepare, { target, layouts, version }); return prepared.promise
         },
         outputPosition(target: AttachmentKey, samplePosition: bigint, valid: boolean, observedNs?: bigint) {
