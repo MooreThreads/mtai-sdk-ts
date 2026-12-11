@@ -8,7 +8,7 @@ import type { AvatarAttachment, AvatarMediaEvent } from '../voice/avatarMediaHos
 class Socket {
   static instances: Socket[] = []
   readyState = 1; sent: any[] = []; onmessage: any; onclose: any; onerror: any; onopen: any
-  constructor() { Socket.instances.push(this) }
+  constructor(public readonly url = '') { Socket.instances.push(this) }
   send(value: string) { this.sent.push(JSON.parse(value)) }
   message(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }) }
   close() { this.readyState = 3; this.onclose?.() }
@@ -187,5 +187,72 @@ test('media failure displays the unified service-outage badge without a retry bu
   expect(f.session.mediaStatus).toBe('ready')
   expect(ws.sent.filter(message => message.type === 'session.start')).toHaveLength(1)
   expect(ws.readyState).toBe(1)
+  await f.session.close()
+})
+
+test('network_notice snapshots render wifi_unstable and network_switching in the same badge UI and clear on recovery', async () => {
+  const f = fixture()
+  const ws = await f.connected()
+  expect(ws.url).toContain('service_snapshot=v1')
+  expect(ws.url).toContain('network_notice=v1')
+  ws.message({
+    type: 'session.state', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION,
+    state: 'connected', service_snapshot: 'v1', state_epoch: 'epoch-net', generation: 1,
+  })
+  await flush()
+  ws.message({
+    type: 'session.snapshot', session_id: 'avatar-channel-session', state_epoch: 'epoch-net', revision: 1,
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+      service: { status: 'connecting' },
+      network_warning: 'wifi_unstable',
+    },
+  })
+  await flush()
+  // Suppress wifi_unstable while connecting; render only once service is ready.
+  expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
+
+  ws.message({
+    type: 'session.snapshot', session_id: 'avatar-channel-session', state_epoch: 'epoch-net', revision: 2,
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+      service: { status: 'ready' },
+      network_warning: 'wifi_unstable',
+    },
+  })
+  await flush()
+  const warnBadge = f.parent.querySelector('[data-mtai-player-error]')
+  expect(warnBadge?.textContent).toContain('网络信号不稳定，建议连接有线网络')
+  // Ready + wifi_unstable keeps text submissions working.
+  const sending = f.session.send({ type: 'input', text: 'still works' })
+  const sentFrame = ws.sent.find(message => message.type === 'text.input')
+  expect(sentFrame).toBeDefined()
+  ws.message({ type: 'text.accepted', session_id: 'avatar-channel-session', request_id: sentFrame.request_id, turn_id: 'T1' })
+  await sending
+
+  ws.message({
+    type: 'session.snapshot', session_id: 'avatar-channel-session', state_epoch: 'epoch-net', revision: 3,
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+      service: { status: 'unavailable', reason: 'network_switching' },
+    },
+  })
+  await flush()
+  const switchBadge = f.parent.querySelector('[data-mtai-player-error]')
+  expect(switchBadge?.textContent).toContain('网络波动，正在切换更稳定的网络')
+
+  ws.message({
+    type: 'session.snapshot', session_id: 'avatar-channel-session', state_epoch: 'epoch-net', revision: 4,
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+      service: { status: 'ready' },
+    },
+  })
+  await flush()
+  expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
   await f.session.close()
 })

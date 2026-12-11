@@ -35,3 +35,42 @@ test('projects trusted tts_error provider_failure and ignores untrusted values',
   projection.ingest({ ...base, revision: 3 })
   expect(projection.snapshot()?.state.tts_error).toBeUndefined()
 })
+
+test('strictly validates network_switching and network_warning without advancing revision on invalid frames', () => {
+  const unnegotiated = createSessionSnapshotProjection('s')
+  const base = {
+    type: 'session.snapshot',
+    session_id: 's',
+    state_epoch: 'e',
+    state: {
+      conversation: { state: 'ended', phase: 'idle' },
+      audio_input: { source: 'xunfei', status: 'ready', source_revision: 1, capture_turn_id: null },
+    },
+  }
+  // Unnegotiated projection must reject network_warning and not advance revision.
+  expect(unnegotiated.ingest({ ...base, revision: 1, state: { ...base.state, network_warning: 'wifi_unstable' } })).toEqual([])
+  expect(unnegotiated.snapshot()).toBeUndefined()
+
+  const projection = createSessionSnapshotProjection('s')
+  projection.acknowledge('e')
+  expect(projection.ingest({
+    ...base, revision: 1,
+    state: { ...base.state, service: { status: 'ready' }, network_warning: 'wifi_unstable' },
+  })).toHaveLength(1)
+  expect(projection.snapshot()?.state.network_warning).toBe('wifi_unstable')
+
+  // Invalid network_warning value (including null) is rejected without advancing revision.
+  expect(projection.ingest({
+    ...base, revision: 2,
+    state: { ...base.state, service: { status: 'ready' }, network_warning: null },
+  })).toEqual([])
+  expect(projection.snapshot()?.revision).toBe(1)
+
+  // Revision 2 is still accepted after the rejected frame.
+  expect(projection.ingest({
+    ...base, revision: 2,
+    state: { ...base.state, service: { status: 'unavailable', reason: 'network_switching' } },
+  })).toHaveLength(1)
+  expect(projection.service()).toEqual({ status: 'unavailable', reason: 'network_switching' })
+  expect(projection.snapshot()?.state.network_warning).toBeUndefined()
+})

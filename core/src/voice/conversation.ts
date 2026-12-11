@@ -53,6 +53,7 @@ export function createConversationConnection(options: ConversationOptions) {
   const sessionId = options.voice.sessionId
   const url = new URL(voiceClientWebSocketUrl(options.voice.interaction_endpoint, options.videoId, sessionId))
   url.searchParams.set('service_snapshot', 'v1')
+  url.searchParams.set('network_notice', 'v1')
   const ws = (options.socketFactory ?? (address => new WebSocket(address)))(url.toString())
   const snapshots = createSnapshotObservation()
   let acknowledgedEpoch: string | undefined

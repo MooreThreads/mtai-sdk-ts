@@ -1,4 +1,4 @@
-import type { AudioInputErrorCode } from '../voice/sessionSnapshot'
+import type { AudioInputErrorCode, NetworkWarningCode, ServiceUnavailableReason } from '../voice/sessionSnapshot'
 
 const svgNamespace = 'http://www.w3.org/2000/svg'
 
@@ -12,9 +12,10 @@ const microphoneErrorMessages: Record<AudioInputErrorCode, string> = {
 
 export const AVATAR_MEDIA_UNAVAILABLE_NOTICE = '服务暂不可用，正在加紧修复'
 
-export function voiceNoticeMessage(serviceError: 'service_fault' | 'local_network' | 'unknown' | undefined,
+export function voiceNoticeMessage(serviceError: ServiceUnavailableReason | undefined,
     inputError: AudioInputErrorCode | undefined, wakeHint: boolean, asrUnavailable = false,
-    ttsUnavailable = false, mediaUnavailable = false): string | undefined {
+    ttsUnavailable = false, mediaUnavailable = false, networkWarning?: NetworkWarningCode): string | undefined {
+    if (serviceError === 'network_switching') return '网络波动，正在切换更稳定的网络'
     if (serviceError === 'local_network') return '本地网络异常，请检查网络连接'
     if (serviceError === 'unknown') return '暂时无法连接服务，请稍后重试'
     if (serviceError === 'service_fault') return '服务暂不可用，正在加紧修复'
@@ -23,6 +24,7 @@ export function voiceNoticeMessage(serviceError: 'service_fault' | 'local_networ
     if (ttsUnavailable) return '语音合成服务暂不可用，请稍后重试。'
     if (wakeHint) return '无法收到唤醒事件，请重启设备。'
     if (mediaUnavailable) return AVATAR_MEDIA_UNAVAILABLE_NOTICE
+    if (networkWarning === 'wifi_unstable') return '网络信号不稳定，建议连接有线网络'
 }
 
 const badgeStyles = `

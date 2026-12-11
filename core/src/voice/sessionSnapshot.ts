@@ -6,8 +6,11 @@ export type AudioInputErrorCode = typeof audioInputErrorCodes[number]
 const wakeHintCodes = ['wake_event_not_observed', 'wake_publisher_unavailable'] as const
 export type WakeHintCode = typeof wakeHintCodes[number]
 
+export type ServiceUnavailableReason = 'service_fault' | 'local_network' | 'unknown' | 'network_switching'
+export type NetworkWarningCode = 'wifi_unstable'
+
 export type ServiceState = { status: 'connecting' | 'ready' }
-  | { status: 'unavailable'; reason: 'service_fault' | 'local_network' | 'unknown' }
+  | { status: 'unavailable'; reason: ServiceUnavailableReason }
 
 /** The latest validated client snapshot; opaque epochs scope revisions to one execution. */
 export type VoiceSessionSnapshot = Readonly<{
@@ -31,6 +34,7 @@ export type VoiceSessionSnapshot = Readonly<{
     service?: Readonly<ServiceState>,
     asr_error?: 'provider_failure',
     tts_error?: 'provider_failure',
+    network_warning?: NetworkWarningCode,
   }>,
 }>
 
@@ -69,7 +73,8 @@ export function createSnapshotObservation() {
 function serviceState(value: any): ServiceState | undefined {
   if (!value || typeof value !== 'object') return
   if (value.status === 'unavailable') {
-    if (Object.keys(value).length === 2 && ['service_fault', 'local_network', 'unknown'].includes(value.reason)) {
+    if (Object.keys(value).length === 2
+        && ['service_fault', 'local_network', 'unknown', 'network_switching'].includes(value.reason)) {
       return { status: value.status, reason: value.reason }
     }
   } else if (Object.keys(value).length === 1 && (value.status === 'ready' || value.status === 'connecting')) {
@@ -115,6 +120,9 @@ export function createSessionSnapshotProjection(sessionId: string) {
           : input.capture_turn_id !== null)) return []
     const observed = negotiated ? serviceState(event.state.service) : undefined
     if (negotiated ? !observed : Object.prototype.hasOwnProperty.call(event.state, 'service')) return []
+    const hasNetworkWarning = Object.prototype.hasOwnProperty.call(event.state, 'network_warning')
+    if (hasNetworkWarning && (!negotiated || event.state.network_warning !== 'wifi_unstable')) return []
+    const networkWarning: NetworkWarningCode | undefined = hasNetworkWarning ? 'wifi_unstable' : undefined
     const wakeHint = input.source === 'xunfei' && wakeHintCodes.includes(input.wake_hint) ? input.wake_hint : undefined
     epoch = event.state_epoch
     revision = event.revision
@@ -131,6 +139,7 @@ export function createSessionSnapshotProjection(sessionId: string) {
         ...(observed ? { service: Object.freeze(observed) } : {}),
         ...(event.state.asr_error === 'provider_failure' ? { asr_error: 'provider_failure' } as const : {}),
         ...(event.state.tts_error === 'provider_failure' ? { tts_error: 'provider_failure' } as const : {}),
+        ...(networkWarning !== undefined ? { network_warning: networkWarning } : {}),
       }),
     })
     const status = conversation.state === 'ended' ? 'sleeping'

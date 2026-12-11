@@ -37,7 +37,7 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
     const next = current ? voiceNoticeMessage(state?.status === 'unavailable' ? state.reason : undefined,
       current.voice.audioInputError(), Boolean(snapshot?.audio_input.wake_hint),
       snapshot?.asr_error === 'provider_failure', snapshot?.tts_error === 'provider_failure',
-      mediaStatus === 'failed') : undefined
+      mediaStatus === 'failed', state?.status === 'ready' ? snapshot?.network_warning : undefined) : undefined
     if (next === notice) return
     notice = next
     badge?.remove()
