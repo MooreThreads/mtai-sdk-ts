@@ -1,3 +1,21 @@
+import { EventEmitter } from 'node:events'
+const mockWorkers: Array<EventEmitter & { postMessage: jest.Mock }> = []
+jest.mock('node:worker_threads', () => ({
+  Worker: jest.fn().mockImplementation(() => {
+    const worker = Object.assign(new EventEmitter(), {
+      postMessage: jest.fn((cmd: { type: string }) => {
+        if (cmd.type === 'close') {
+          queueMicrotask(() => {
+            worker.emit('message', { type: 'closed', drained: false })
+            worker.emit('exit', 0)
+          })
+        }
+      }),
+    })
+    mockWorkers.push(worker)
+    return worker
+  }),
+}))
 import { installAvatarHost, type MainPorts, type AvatarWindow } from './main'
 import { avatarChannels } from './preload'
 import type { AvatarNative, ConnectionEvent } from './attachmentRuntime'
@@ -208,4 +226,42 @@ it('synchronous native playback construction failure rejects attachment and join
 
 it('peer failure before graphics preparation retires without waiting for an uncreated receiver',async()=>{
  const f=fixture();const attaching=f.host.attach(attachment);const failure=expect(attaching).rejects.toThrow('socket failed');await tick();f.receive({type:'failed',message:'socket failed'});await failure;await tick();await f.host.dispose();expect(f.connection.close).toHaveBeenCalled()
+})
+
+it('forwards v3 timeline position observedNs over IPC to the renderer window', async () => {
+ mockWorkers.length = 0
+ const native: AvatarNative = {
+  localMediaVersion: 3,
+  claimAllocation: () => ({ fd: 43, close: jest.fn() }),
+  createConnection: jest.fn(),
+  createPlayback: jest.fn(),
+  monotonicNs: () => 123n,
+ }
+ const sent: any[] = []
+ const contents = {
+  mainFrame: {},
+  send: jest.fn((channel: string, payload: unknown) => { sent.push([channel, payload]) }),
+  on: jest.fn(),
+  removeListener: jest.fn(),
+ }
+ const window: AvatarWindow = { webContents: contents, on: jest.fn(), removeListener: jest.fn() }
+ const ports: MainPorts = {
+  ipcMain: { handle: jest.fn(), removeHandler: jest.fn(), on: jest.fn(), removeListener: jest.fn() },
+  sharedTexture: { importSharedTexture: options => ({ release: () => options.allReferencesReleased() }), sendSharedTexture: jest.fn(async () => {}) },
+ }
+ const host = installAvatarHost(window, { socketPath: '/trusted', nativeAddonPath: '/trusted/native.node' }, ports, native)
+ const attaching = host.attach({ ...attachment, localMediaVersion: 3 })
+ await tick()
+ const worker = mockWorkers[0]
+ expect(worker).toBeDefined()
+ worker.emit('message', { type: 'attached' })
+ await attaching
+
+ worker.emit('message', { type: 'position', samplePosition: 512n, observedNs: 1_000_000_000n, valid: true })
+ worker.emit('message', { type: 'position', samplePosition: 512n, observedNs: 1_021_333_333n, valid: false })
+ expect(sent.filter(([ch]) => ch === avatarChannels.position)).toEqual([
+  [avatarChannels.position, { target, samplePosition: 512n, observedNs: 1_000_000_000n, valid: true }],
+  [avatarChannels.position, { target, samplePosition: 512n, observedNs: 1_021_333_333n, valid: false }],
+ ])
+ await host.dispose()
 })

@@ -14,6 +14,7 @@ export const avatarChannels = Object.freeze({ bridgeChallenge: 'mtai:avatar:brid
 export type PrepareAvatar = { target: AttachmentKey, layouts: readonly [Layout, Layout], version?: 2 | 3 }
 export interface PreloadPorts {
   diagnostics?: TextureDiagnosticObserver
+  monotonicNs?: () => bigint
   ipc: { on(channel: string, listener: (event: unknown, payload: any) => void): void,
     removeListener(channel: string, listener: (event: unknown, payload: any) => void): void,
     send(channel: string, payload: unknown): void }
@@ -70,7 +71,26 @@ function installWindowBridge() {
   ipcRenderer.send(avatarChannels.bridgeReady)
 }
 
+const NS_PER_SECOND = 1_000_000_000n
+type PositionAnchor = { readonly samplePosition: bigint, readonly observedNs?: bigint }
 const same = (a: AttachmentKey, b: AttachmentKey) => a.sessionId === b.sessionId && a.generation === b.generation && a.attachment === b.attachment
+
+/** Extrapolate the confirmed PipeWire playout sample across rAF ticks between
+ * discrete audio quanta using the shared CLOCK_MONOTONIC domain. Startup
+ * pre-roll (samplePosition === 0n) stays anchored until real audio advances. */
+function extrapolateSamplePosition(
+  anchor: PositionAnchor,
+  sampleRate: number | undefined,
+  monotonicNs: (() => bigint) | undefined,
+): bigint {
+  if (anchor.samplePosition <= 0n || anchor.observedNs === undefined || !monotonicNs
+      || sampleRate === undefined || !Number.isSafeInteger(sampleRate) || sampleRate <= 0) {
+    return anchor.samplePosition
+  }
+  const elapsedNs = monotonicNs() - anchor.observedNs
+  if (elapsedNs <= 0n) return anchor.samplePosition
+  return anchor.samplePosition + (elapsedNs * BigInt(sampleRate)) / NS_PER_SECOND
+}
 
 /** Actual preload registration. The canvas is SDK-owned in the existing media
  * slot; it can be hidden/offDOM and never gates capture/conversation on show. */
@@ -81,25 +101,40 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   const electron = input ? undefined : require('electron')
   const ports: PreloadPorts = input ?? { ipc: electron.ipcRenderer, sharedTexture: electron.sharedTexture }
   const diagnostics = ports.diagnostics ?? (!input ? chromiumTextureDiagnostics(process.env.MTAI_TEXTURE_TRACE === '1') : undefined)
+  const monotonicNs: (() => bigint) | undefined = ports.monotonicNs
+    ?? (typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function'
+      ? () => process.hrtime.bigint()
+      : undefined)
   let graphicsFailure: Error | undefined
   const makeCover = () => new WebGLCover(canvas, error => { graphicsFailure = error; fail(error) }, diagnostics)
   let cover = makeCover()
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
-  let refreshId: number | undefined, samplePosition: bigint | undefined
+  let refreshId: number | undefined, positionAnchor: PositionAnchor | undefined
   const isHidden = () => typeof document !== 'undefined' && document.hidden === true
   const refresh = () => {
     refreshId = undefined
     if (!receiver || disposed || retirement) return
-    if (samplePosition !== undefined) receiver.refresh(samplePosition)
+    if (positionAnchor !== undefined) {
+      receiver.refresh(extrapolateSamplePosition(positionAnchor, prepared?.layouts[0].sampleRate, monotonicNs))
+    }
     refreshId = requestAnimationFrame(refresh)
   }
-  const position = (_event: unknown, value: { target: AttachmentKey, samplePosition: bigint, valid: boolean }) => {
-    if (prepared?.version === 3 && same(value.target, prepared.target)) {
-      samplePosition = value.valid ? value.samplePosition : undefined
-      if (samplePosition !== undefined && isHidden() && receiver && !disposed && !retirement) {
-        receiver.retireOverdue(samplePosition)
-      }
+  const position = (_event: unknown, value: { target: AttachmentKey, samplePosition: bigint, valid: boolean, observedNs?: bigint }) => {
+    if (disposed || retirement || prepared?.version !== 3 || !same(value.target, prepared.target)) return
+    if (!value.valid) {
+      positionAnchor = undefined
+      return
+    }
+    const observedNs = typeof value.observedNs === 'bigint' && value.observedNs > 0n ? value.observedNs : undefined
+    if (observedNs !== undefined && positionAnchor?.observedNs !== undefined
+        && (observedNs < positionAnchor.observedNs
+          || (observedNs === positionAnchor.observedNs && value.samplePosition < positionAnchor.samplePosition))) {
+      return
+    }
+    positionAnchor = { samplePosition: value.samplePosition, observedNs }
+    if (isHidden() && receiver) {
+      receiver.retireOverdue(positionAnchor.samplePosition)
     }
   }
   let graphicsTarget: AttachmentKey | undefined
@@ -123,6 +158,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     if (disposed) return
     if (receiver) { fail(new Error('avatar receiver replacement requires joined retirement')); return }
     retirement = undefined
+    positionAnchor = undefined
     prepared = value; layout = value.layouts[0]
     // Retiring the receiver leaves the canvas in place. If a device or manual
     // retry reaches prepare before restoration, the new target owns the loss.
@@ -143,7 +179,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   const closeReceiver = () => {
     if (retirement) return retirement
     if (refreshId !== undefined) cancelAnimationFrame(refreshId)
-    refreshId = undefined; samplePosition = undefined
+    refreshId = undefined; positionAnchor = undefined
     const owned = receiver
     retirement = Promise.resolve().then(async () => {
       await owned?.close()
@@ -170,8 +206,8 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     }
     if (!receiver) { importedSharedTexture.release(); return }
     receiver.receive(importedSharedTexture, message)
-    if (prepared.version === 3 && samplePosition !== undefined && isHidden() && !disposed && !retirement) {
-      receiver.retireOverdue(samplePosition)
+    if (prepared.version === 3 && positionAnchor !== undefined && isHidden() && !disposed && !retirement) {
+      receiver.retireOverdue(positionAnchor.samplePosition)
     }
   })
   return {

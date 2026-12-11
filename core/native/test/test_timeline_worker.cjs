@@ -157,8 +157,8 @@ function createRuntime(socketPath, options = {}) {
   const destination = {
     frame: 'main-frame',
     async prepare() {},
-    outputPosition(_target, samplePosition, valid) {
-      positions.push({ samplePosition, valid });
+    outputPosition(_target, samplePosition, valid, observedNs) {
+      positions.push({ samplePosition, valid, observedNs });
     },
     async accepted() {},
     async retire() {},
@@ -257,7 +257,7 @@ async function gracefulDrainAndTerminalSettlement() {
 
     assert.equal(ctx.ended, 1);
     assert.equal(ctx.events.filter(e => e.type === 'failed').length, 0);
-    assert.ok(ctx.positions.some(p => p.samplePosition === 3n && p.valid === true));
+    assert.ok(ctx.positions.some(p => p.samplePosition === 3n && p.valid === true && typeof p.observedNs === 'bigint' && p.observedNs > 0n));
 
     // onEnd fires strictly inside TimelineWorkerHost's worker.once('exit'); both
     // claimed leases must remain valid in main until AttachmentRuntime.close().
@@ -426,7 +426,7 @@ async function abortDuringBackpressuredGracefulFinish() {
     // retire(true) enters connection.finish() (backpressured) AND playback.close()
     // runs pw_stream_disconnect() (testAttempts() becomes 1).
     const pcm = await consumeUntil(() =>
-      ctx.positions.some(p => p.samplePosition === 3n && p.valid === true) && addon.testAttempts() >= 1);
+      ctx.positions.some(p => p.samplePosition === 3n && p.valid === true && typeof p.observedNs === 'bigint' && p.observedNs > 0n) && addon.testAttempts() >= 1);
     assert.deepEqual(pcm, Buffer.from([1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0]));
 
     await nextTick();
@@ -476,7 +476,7 @@ async function postEosPeerEofCompletesGracefully() {
     assert.deepEqual(pcm, Buffer.from([1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0]));
     assert.equal(ctx.ended, 1);
     assert.equal(ctx.events.filter(e => e.type === 'failed').length, 0);
-    assert.ok(ctx.positions.some(p => p.samplePosition === 3n && p.valid === true));
+    assert.ok(ctx.positions.some(p => p.samplePosition === 3n && p.valid === true && typeof p.observedNs === 'bigint' && p.observedNs > 0n));
 
     assert.equal(addon.testFdContent(fd7), 'rgba');
     assert.equal(addon.testFdContent(fd8), 'ARGB');

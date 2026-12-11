@@ -38,7 +38,7 @@ export interface TextureDestination {
   readonly frame: unknown
   /** Establish the actual receiver/context before the import acceptance probe. */
   prepare(target: AttachmentKey, layouts: readonly [Layout, Layout], version?: 2 | 3): Promise<void>
-  outputPosition?(target: AttachmentKey, samplePosition: bigint, valid: boolean): void
+  outputPosition?(target: AttachmentKey, samplePosition: bigint, valid: boolean, observedNs?: bigint): void
   accepted(target: AttachmentKey, allocation: bigint): Promise<void>
   retire(target: AttachmentKey): Promise<void>
 }
@@ -89,7 +89,7 @@ export class AttachmentRuntime {
           this.native.claimAllocation, event => {
             if (this.closing) return
             try {
-              if (event.type === 'position') this.destination.outputPosition!(this.target, event.samplePosition, event.valid)
+              if (event.type === 'position') this.destination.outputPosition!(this.target, event.samplePosition, event.valid, event.observedNs)
               else if (event.type === 'ended') this.onEnd?.()
               else this.receive(event)
             } catch (error) { this.fail(errorOf(error)) }

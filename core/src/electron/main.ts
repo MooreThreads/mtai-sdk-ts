@@ -167,8 +167,9 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
           if (unavailable) throw new Error('avatar renderer unavailable')
           window.webContents.send(avatarChannels.prepare, { target, layouts, version }); return prepared.promise
         },
-        outputPosition(target: AttachmentKey, samplePosition: bigint, valid: boolean) {
-          window.webContents.send(avatarChannels.position, { target, samplePosition, valid })
+        outputPosition(target: AttachmentKey, samplePosition: bigint, valid: boolean, observedNs?: bigint) {
+          window.webContents.send(avatarChannels.position,
+            observedNs !== undefined ? { target, samplePosition, observedNs, valid } : { target, samplePosition, valid })
         },
         accepted(_target: AttachmentKey, allocation: bigint) {
           const pending = wait(); accepted.set(allocation, pending); return pending.promise

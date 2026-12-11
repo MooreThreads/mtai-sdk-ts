@@ -17,7 +17,7 @@ export class TimelineWorkerHost {
   constructor(socketPath: string, nativeAddonPath: string, target: AttachmentKey,
     private claim: (token: string, allocation: bigint) => AllocationLease,
     receive: (event: { type: 'attached' } | { type: 'ended' } | { type: 'picture' | 'layout', wire: Uint8Array }
-      | { type: 'position', samplePosition: bigint, valid: boolean } | { type: 'failed', message: string }) => void) {
+      | { type: 'position', samplePosition: bigint, observedNs: bigint, valid: boolean } | { type: 'failed', message: string }) => void) {
     const start: TimelineStart = { token: this.token, socketPath, nativeAddonPath, target }
     this.worker = new Worker(require.resolve('./timelineWorker'), { workerData: start })
     this.exit = new Promise((resolve, reject) => {

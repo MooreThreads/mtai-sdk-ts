@@ -5,7 +5,7 @@ import { decodeLocalMedia, encodeLocalMedia, type AttachmentKey } from '../voice
 export interface TimelineStart { socketPath: string, nativeAddonPath: string, target: AttachmentKey, token: string }
 export type TimelineCommand = { type: 'accept', allocation: bigint } | { type: 'control', wire: Uint8Array } | { type: 'close' }
 export type TimelineNotice = { type: 'layout' | 'picture', wire: Uint8Array } | { type: 'attached' } | { type: 'closed', drained: boolean }
-  | { type: 'position', samplePosition: bigint, valid: boolean } | { type: 'failed' | 'closeFailed', message: string }
+  | { type: 'position', samplePosition: bigint, observedNs: bigint, valid: boolean } | { type: 'failed' | 'closeFailed', message: string }
 
 const port = parentPort!
 const start: TimelineStart = workerData
@@ -44,7 +44,7 @@ function receive(event: ConnectionEvent) {
                   throw new Error('invalid timeline output observation')
                 // A live producer still needs the device position after EOS.
                 if (!peerEnded) connection!.sendControl(Buffer.from(encodeLocalMedia({ kind: 'outputPosition', target: start.target, samplePosition, observedNs, valid }, 3)))
-                post({ type: 'position', samplePosition, valid })
+                post({ type: 'position', samplePosition, observedNs, valid })
               } else if (audioEvent.type === 'failed') fail(audioEvent.message ?? 'avatar audio failed')
               else if (audioEvent.type === 'drained') {
                 // All pictures were returned before EOS. Only the device can finish normal playback.

@@ -10,9 +10,9 @@ jest.mock('./webglCover',()=>({WebGLCover:jest.fn().mockImplementation(()=>({che
 const target={sessionId:'dh',generation:'g',attachment:'a'}
 const layout={allocation:7n,width:4,height:3,fourcc:ABGR8888,stride:16n,offset:0n,modifier:0n,extent:48n,rowOrigin:1,colorSpace:1,sampleRate:16000,channels:1,sampleFormat:1}
 const layouts=[layout,{...layout,allocation:8n}] as const
-function fixture(){
+function fixture(options?: { monotonicNs?: () => bigint }){
  const handlers=new Map<string,Function>(),messages:[string,any][]=[];let receive!:(data:{importedSharedTexture:ImportedVideo},message:TextureMessage)=>Promise<void>
- const ports:PreloadPorts={ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
+ const ports:PreloadPorts={monotonicNs:options?.monotonicNs,ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
  const canvas = document.createElement('canvas')
  const bridge=installAvatarBridge(canvas,ports)
  const retired = () => new Promise<void>(resolve => {
@@ -158,4 +158,261 @@ it('retires overdue v3 pictures unseen on position updates and receive while doc
   if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
   else delete (document as any).hidden
  }
+})
+
+function mockRaf() {
+ let nextId = 0
+ const pending = new Map<number, FrameRequestCallback>()
+ const raf = jest.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => {
+  const id = ++nextId
+  pending.set(id, cb)
+  return id
+ })
+ const caf = jest.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => {
+  pending.delete(id)
+ })
+ return {
+  tick() {
+   const entries = [...pending.entries()]
+   pending.clear()
+   for (const [, cb] of entries) cb(0)
+  },
+  restore() { raf.mockRestore(); caf.mockRestore() },
+ }
+}
+
+const layouts24k = [{ ...layout, sampleRate: 24000 }, { ...layout, allocation: 8n, sampleRate: 24000 }] as const
+
+it('extrapolates v3 samplePosition between PipeWire quanta on visible rAF ticks using floor math', async () => {
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  submit.mockClear(); f.messages.length = 0
+
+  await f.receive(1n, 'g', 7n, 1000n)
+  await f.receive(2n, 'g', 8n, 1960n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 760n, observedNs: 1_000_000_000n, valid: true })
+
+  // +5 ms -> 760 + 120 = 880 < 1000
+  nowNs = 1_005_000_000n; raf.tick()
+  expect(submit).not.toHaveBeenCalled()
+
+  // +10 ms -> 760 + 240 = 1000 -> Picture 1 draws
+  nowNs = 1_010_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.submitted, { identity: { ...target, allocation: 7n, sequence: 1n }, ok: true }]])
+
+  // +49.999999 ms -> 760 + floor(1199.999976) = 1959 < 1960 (floor, no early round-up)
+  nowNs = 1_049_999_999n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+
+  // +50 ms -> 760 + 1200 = 1960 -> Picture 2 draws
+  nowNs = 1_050_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(2)
+  expect(f.messages[1]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 8n, sequence: 2n }, ok: true }])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
+})
+
+it('does not extrapolate during startup pre-roll (samplePosition === 0n)', async () => {
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  submit.mockClear(); f.messages.length = 0
+
+  await f.receive(1n, 'g', 7n, 0n)
+  await f.receive(2n, 'g', 8n, 960n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 0n, observedNs: 1_000_000_000n, valid: true })
+
+  nowNs = 1_060_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.submitted, { identity: { ...target, allocation: 7n, sequence: 1n }, ok: true }]])
+
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 500n, observedNs: 1_065_000_000n, valid: true })
+  nowNs = 1_085_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(2)
+  expect(f.messages[1]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 8n, sequence: 2n }, ok: true }])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
+})
+
+it('handles negative elapsedNs, stale observedNs, and valid=false anchor reset', async () => {
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  submit.mockClear(); f.messages.length = 0
+
+  // nowNs < observedNs -> 0 delta (draws 900n, holds 1000n)
+  await f.receive(1n, 'g', 7n, 900n)
+  await f.receive(2n, 'g', 8n, 1000n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 900n, observedNs: 1_020_000_000n, valid: true })
+  raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages[0]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 7n, sequence: 1n }, ok: true }])
+
+  // Stale observedNs ignored: anchor 1200n @ 2s followed by stale 800n @ 1.9s must not jump to 800 + 2400 = 3200
+  await f.receive(3n, 'g', 7n, 2000n)
+  nowNs = 2_000_000_000n
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1200n, observedNs: 2_000_000_000n, valid: true })
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 800n, observedNs: 1_900_000_000n, valid: true })
+  raf.tick()
+  expect(submit).toHaveBeenCalledTimes(2)
+  expect(f.messages[1]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 8n, sequence: 2n }, ok: true }])
+
+  // valid=false clears anchor so advancing clock does not draw Picture 3 (pos 2000n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1200n, observedNs: 2_001_000_000n, valid: false })
+  nowNs = 2_100_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(2)
+
+  // Resuming with valid=true extrapolates again cleanly
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1880n, observedNs: 2_100_000_000n, valid: true })
+  nowNs = 2_105_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(3)
+  expect(f.messages[2]).toEqual([avatarChannels.submitted, { identity: { ...target, allocation: 7n, sequence: 3n }, ok: true }])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
+})
+
+it('falls back to raw samplePosition when observedNs is absent/zero, hrtime.bigint is missing, or sampleRate is invalid', async () => {
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ const expectedSeq1 = [[avatarChannels.submitted, { identity: { ...target, allocation: 7n, sequence: 1n }, ok: true }]]
+ try {
+  // Absent and zero observedNs
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  submit.mockClear(); f.messages.length = 0
+  await f.receive(1n, 'g', 7n, 1000n)
+  await f.receive(2n, 'g', 8n, 1200n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, valid: true })
+  nowNs = 1_100_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual(expectedSeq1)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, observedNs: 0n, valid: true })
+  nowNs = 1_200_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual(expectedSeq1)
+  await f.bridge.dispose()
+
+  // Missing process.hrtime.bigint
+  const hrtimeDescriptor = Object.getOwnPropertyDescriptor(process, 'hrtime')
+  Object.defineProperty(process, 'hrtime', { configurable: true, writable: true, value: {} })
+  try {
+   submit.mockClear()
+   const f2 = fixture()
+   f2.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+   await f2.receive(0n); await f2.receive(0n, 'g', 8n)
+   f2.messages.length = 0
+   await f2.receive(1n, 'g', 7n, 1000n)
+   await f2.receive(2n, 'g', 8n, 1200n)
+   f2.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, observedNs: 1_000_000_000n, valid: true })
+   raf.tick()
+   expect(submit).toHaveBeenCalledTimes(1)
+   expect(f2.messages).toEqual(expectedSeq1)
+   await f2.bridge.dispose()
+  } finally {
+   if (hrtimeDescriptor) Object.defineProperty(process, 'hrtime', hrtimeDescriptor)
+  }
+
+  // Invalid sampleRate: non-integer (would throw RangeError in BigInt) and negative (would regress below 1000n)
+  for (const badRate of [16000.5, -24000]) {
+   submit.mockClear()
+   const f3 = fixture({ monotonicNs: () => nowNs })
+   const badLayouts = [{ ...layout, sampleRate: badRate }, { ...layout, allocation: 8n, sampleRate: badRate }] as const
+   f3.handlers.get(avatarChannels.prepare)!(null, { target, layouts: badLayouts, version: 3 })
+   await f3.receive(0n); await f3.receive(0n, 'g', 8n)
+   f3.messages.length = 0
+   await f3.receive(1n, 'g', 7n, 1000n)
+   await f3.receive(2n, 'g', 8n, 1100n)
+   nowNs = 1_050_000_000n
+   f3.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, observedNs: 1_000_000_000n, valid: true })
+   raf.tick()
+   expect(submit).toHaveBeenCalledTimes(1)
+   expect(f3.messages).toEqual(expectedSeq1)
+   await f3.bridge.dispose()
+  }
+ } finally { raf.restore() }
+})
+
+it('hidden window retireOverdue uses raw confirmed samplePosition, not extrapolated position', async () => {
+ const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.release.mockClear(); submit.mockClear(); f.messages.length = 0
+
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1000n, observedNs: 1_000_000_000n, valid: true })
+  // Extrapolated would be 3400n, but confirmed is 1000n < 1500n: must NOT retire on receive
+  nowNs = 1_100_000_000n
+  await f.receive(1n, 'g', 7n, 1500n)
+  expect(f.release).not.toHaveBeenCalled()
+  expect(f.messages).toEqual([])
+
+  // Position update to 1400n with extrapolated 2600n: still < 1500n confirmed
+  nowNs = 1_150_000_000n
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1400n, observedNs: 1_100_000_000n, valid: true })
+  expect(f.release).not.toHaveBeenCalled()
+  expect(f.messages).toEqual([])
+
+  // Confirmed position reaches 1500n -> now retires unseen
+  nowNs = 1_160_000_000n
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1500n, observedNs: 1_160_000_000n, valid: true })
+  expect(submit).not.toHaveBeenCalled()
+  expect(f.release).toHaveBeenCalledTimes(1)
+  expect(f.messages).toEqual([[avatarChannels.unseen, { identity: { ...target, allocation: 7n, sequence: 1n } }]])
+  await f.bridge.dispose()
+ } finally {
+  raf.restore()
+  if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
+  else delete (document as any).hidden
+ }
+})
+
+it('clears anchor across retire with in-flight position and adopts new sampleRate on re-prepare', async () => {
+ const raf = mockRaf()
+ let nowNs = 1_000_000_000n
+ try {
+  const f = fixture({ monotonicNs: () => nowNs })
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts, version: 3 }) // 16 kHz
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 50000n, observedNs: 1_000_000_000n, valid: true })
+
+  // Trigger retire and inject an in-flight position before retirement resolves
+  const retiring = f.retired()
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 60000n, observedNs: 1_010_000_000n, valid: true })
+  await retiring
+
+  // Re-prepare with g2 at 24 kHz
+  const target2 = { ...target, generation: 'g2' }
+  submit.mockClear(); f.messages.length = 0
+  f.handlers.get(avatarChannels.prepare)!(null, { target: target2, layouts: layouts24k, version: 3 })
+  await f.receive(0n, 'g2', 7n); await f.receive(0n, 'g2', 8n)
+  await f.receive(1n, 'g2', 7n, 100n)
+  await f.receive(2n, 'g2', 8n, 740n)
+
+  // Before any g2 position arrives, rAF must not draw using stale g1 anchor
+  nowNs = 2_000_000_000n; raf.tick()
+  expect(submit).not.toHaveBeenCalled()
+
+  // Deliver g2 position at 24 kHz: 500n + 10ms * 24kHz = 740n (16kHz would only reach 660n)
+  f.handlers.get(avatarChannels.position)!(null, { target: target2, samplePosition: 500n, observedNs: 2_000_000_000n, valid: true })
+  nowNs = 2_010_000_000n; raf.tick()
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(f.messages).toContainEqual([avatarChannels.submitted, { identity: { ...target2, allocation: 8n, sequence: 2n }, ok: true }])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
 })

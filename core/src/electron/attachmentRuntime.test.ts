@@ -1,3 +1,21 @@
+import { EventEmitter } from 'node:events'
+const mockWorkers: Array<EventEmitter & { postMessage: jest.Mock }> = []
+jest.mock('node:worker_threads', () => ({
+  Worker: jest.fn().mockImplementation(() => {
+    const worker = Object.assign(new EventEmitter(), {
+      postMessage: jest.fn((cmd: { type: string }) => {
+        if (cmd.type === 'close') {
+          queueMicrotask(() => {
+            worker.emit('message', { type: 'closed', drained: false })
+            worker.emit('exit', 0)
+          })
+        }
+      }),
+    })
+    mockWorkers.push(worker)
+    return worker
+  }),
+}))
 import { AttachmentRuntime, type AvatarNative, type ConnectionEvent } from './attachmentRuntime'
 import { encodeLocalMedia, decodeLocalMedia, ABGR8888, type LocalMediaRecord } from '../voice/localMediaProtocol'
 import type { SharedTextures, TextureIdentity } from './mainTexture'
@@ -139,4 +157,55 @@ it.each(['record', 'throw'])('diagnostics %s preserve paired dispatch, applied o
  for(const event of diagnostics)expect(event.detail.monotonicNs).toBe('123')
  expect(f.controls[0]).toMatchObject({kind:'reuseAck',submissionReceiptNs:123n})
  await f.runtime.close()
+})
+
+it('forwards v3 timeline position observedNs through TimelineWorkerHost to destination.outputPosition', async () => {
+ mockWorkers.length = 0
+ const positions: Array<[unknown, bigint, boolean, bigint | undefined]> = []
+ const native: AvatarNative = {
+  localMediaVersion: 3,
+  claimAllocation: () => ({ fd: 43, close: jest.fn() }),
+  createConnection: jest.fn(),
+  createPlayback: jest.fn(),
+  monotonicNs: () => 123n,
+ }
+ const textures: SharedTextures = {
+  importSharedTexture: options => ({ release: () => options.allReferencesReleased() }),
+  sendSharedTexture: jest.fn(async () => {}),
+ }
+ const destination = {
+  frame: 'main-frame',
+  prepare: jest.fn(async () => {}),
+  outputPosition: (t: unknown, samplePosition: bigint, valid: boolean, observedNs?: bigint) => {
+   positions.push([t, samplePosition, valid, observedNs])
+  },
+  accepted: jest.fn(async () => {}),
+  retire: jest.fn(async () => {}),
+ }
+ const runtime = new AttachmentRuntime(
+  { ...attachment, localMediaVersion: 3 },
+  '/trusted/socket',
+  native,
+  textures,
+  destination,
+  () => {},
+  undefined,
+  '/trusted/native.node',
+ )
+ const attaching = runtime.attach()
+ const worker = mockWorkers[0]
+ expect(worker).toBeDefined()
+ worker.emit('message', { type: 'attached' })
+ await attaching
+
+ worker.emit('message', { type: 'position', samplePosition: 512n, observedNs: 1_000_000_000n, valid: true })
+ worker.emit('message', { type: 'position', samplePosition: 512n, observedNs: 1_021_333_333n, valid: false })
+ expect(positions).toEqual([
+  [target, 512n, true, 1_000_000_000n],
+  [target, 512n, false, 1_021_333_333n],
+ ])
+
+ await runtime.close()
+ worker.emit('message', { type: 'position', samplePosition: 1024n, observedNs: 1_042_666_666n, valid: true })
+ expect(positions).toHaveLength(2)
 })
