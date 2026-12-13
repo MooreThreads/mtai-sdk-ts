@@ -158,6 +158,9 @@ export class AttachmentRuntime {
         case 'picture': {
           const picture = decodeLocalMedia(event.wire, 3)
           if (this.version !== 3 || picture.kind !== 'picture' || !this.texture) throw new Error('timeline picture before preparation')
+          if (this.diagnostics) textureDiagnostic(this.diagnostics, 'picture.received',
+            { ...this.target, allocation: picture.allocation, sequence: picture.sequence },
+            { samplePosition: picture.samplePosition.toString() }, () => this.native.monotonicNs())
           void this.texture.publishPicture(picture).catch(error => this.fail(errorOf(error)))
           break
         }

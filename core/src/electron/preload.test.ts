@@ -10,9 +10,9 @@ jest.mock('./webglCover',()=>({WebGLCover:jest.fn().mockImplementation(()=>({che
 const target={sessionId:'dh',generation:'g',attachment:'a'}
 const layout={allocation:7n,width:4,height:3,fourcc:ABGR8888,stride:16n,offset:0n,modifier:0n,extent:48n,rowOrigin:1,colorSpace:1,sampleRate:16000,channels:1,sampleFormat:1}
 const layouts=[layout,{...layout,allocation:8n}] as const
-function fixture(options?: { monotonicNs?: () => bigint }){
+function fixture(options?: Pick<PreloadPorts, "monotonicNs" | "diagnostics">){
  const handlers=new Map<string,Function>(),messages:[string,any][]=[];let receive!:(data:{importedSharedTexture:ImportedVideo},message:TextureMessage)=>Promise<void>
- const ports:PreloadPorts={monotonicNs:options?.monotonicNs,ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
+ const ports:PreloadPorts={diagnostics:options?.diagnostics,monotonicNs:options?.monotonicNs,ipc:{on:(channel,callback)=>{handlers.set(channel,callback)},removeListener:channel=>{handlers.delete(channel)},send:(channel,payload)=>{messages.push([channel,payload])}},sharedTexture:{setSharedTextureReceiver:callback=>{receive=callback}}}
  const canvas = document.createElement('canvas')
  const bridge=installAvatarBridge(canvas,ports)
  const retired = () => new Promise<void>(resolve => {
@@ -497,4 +497,259 @@ it('preserves main-window hidden state sent before prepare and retires using raw
   if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
   else delete (document as any).hidden
  }
+})
+
+it('traces v3 receiver and actual refresh selection separately, including retirement without display', async () => {
+  const raf = mockRaf()
+  const events: import('./diagnostics').TextureDiagnostic[] = []
+  const f = fixture({ monotonicNs: () => 1_010_000_000n, diagnostics: event => events.push(event) })
+  try {
+    f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+    await f.receive(0n)
+    await f.receive(0n, 'g', 8n)
+    expect(events).toEqual([])
+    f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 500n, observedNs: 1_000_000_000n, valid: true })
+    raf.tick()
+    await f.receive(1n, 'g', 7n, 900n)
+    await f.receive(2n, 'g', 8n, 1000n)
+    expect(events.map(e => e.stage)).toEqual(['receiver.entry', 'receiver.entry'])
+    expect(events[1].detail).toEqual({ monotonicNs: '1010000000', samplePosition: '1000' })
+    f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 760n, observedNs: 1_000_000_000n, valid: true })
+    raf.tick()
+    expect(events.filter(e => e.stage === 'picture.unseen').map(e => e.identity.sequence)).toEqual([1n])
+    expect(events.filter(e => e.stage === 'picture.eligible')).toEqual([expect.objectContaining({
+      identity: { ...target, allocation: 8n, sequence: 2n },
+      detail: { samplePosition: '1000', outputSample: '1000', confirmedSample: '760',
+        observedNs: '1000000000', monotonicNs: '1010000000',
+        previousRefreshSample: '740', previousRefreshNs: '1010000000' },
+    })])
+    expect(f.messages.filter(([channel]) => channel === avatarChannels.submitted)).toHaveLength(1)
+  } finally {
+    await f.bridge.dispose()
+    raf.restore()
+  }
+})
+
+it('marks the application callback only for current v3 pictures and isolates a failing trace sink', async () => {
+  const originalFlag = process.env.MTAI_TEXTURE_TRACE
+  const originalStamp = console.timeStamp
+  const stamp = jest.fn()
+  try {
+    process.env.MTAI_TEXTURE_TRACE = '1'
+    console.timeStamp = stamp
+    installAvatarBridge()
+    const bridge = expose.mock.calls[0][1]
+    const listener = jest.fn()
+    bridge.subscribe(listener)
+    await bridge.attach({ conversationSessionId: 'voice', dh2dSessionId: 'dh', generation: 'g', attachment: 'a' })
+    const event = defaultIpc.on.mock.calls.find(([channel]) => channel === 'mtai:avatar:event')![1]
+    event(null, { type: 'pictureApplied', generation: 'old', sequence: 1n })
+    event(null, { type: 'frameApplied', generation: 'g', sequence: 1n })
+    expect(stamp).not.toHaveBeenCalled()
+    event(null, { type: 'pictureApplied', generation: 'g', sequence: 9007199254740993n })
+    const applied = JSON.parse(stamp.mock.calls[0][0].slice('mtai.texture '.length))
+    expect(applied.stage).toBe('picture.callback')
+    expect(applied.identity).toEqual({ ...target, sequence: '9007199254740993' })
+    expect(BigInt(applied.detail.monotonicNs)).toBeGreaterThan(0n)
+    stamp.mockImplementation(() => { throw Error('trace unavailable') })
+    const next = { type: 'pictureApplied', generation: 'g', sequence: 9007199254740994n }
+    event(null, next)
+    expect(listener).toHaveBeenLastCalledWith(next)
+    await bridge.dispose()
+  } finally {
+    console.timeStamp = originalStamp
+    if (originalFlag === undefined) delete process.env.MTAI_TEXTURE_TRACE
+    else process.env.MTAI_TEXTURE_TRACE = originalFlag
+  }
+})
+
+it('draws a late eligible picture once between visible refreshes and keeps the next one queued', async () => {
+ const raf = mockRaf()
+ try {
+  const f = fixture()
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.messages.length = 0
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1500n, valid: true })
+  raf.tick()
+  await f.receive(1n, 'g', 7n, 1000n)
+  expect(f.messages.map(x => x[1].identity.sequence)).toEqual([1n])
+  await f.receive(2n, 'g', 8n, 1400n)
+  expect(f.messages.map(x => x[1].identity.sequence)).toEqual([1n])
+  raf.tick()
+  expect(f.messages.map(x => x[1].identity.sequence)).toEqual([1n,2n])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
+})
+
+it('never draws future samples on arrival or uses an invalidated refresh', async () => {
+ const raf = mockRaf()
+ try {
+  const f = fixture()
+  f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.messages.length = 0
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1500n, valid: true })
+  raf.tick()
+  await f.receive(1n, 'g', 7n, 1501n)
+  expect(f.messages).toEqual([])
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1600n, valid: false })
+  f.handlers.get(avatarChannels.position)!(null, { target, samplePosition: 1700n, valid: true })
+  await f.receive(2n, 'g', 8n, 1600n)
+  expect(f.messages).toEqual([])
+  raf.tick()
+  expect(f.messages.map(x => x[0])).toEqual([avatarChannels.unseen,avatarChannels.submitted])
+  await f.bridge.dispose()
+ } finally { raf.restore() }
+})
+
+it('consumes an unused visible draw only when the reported position reaches a queued picture', async () => {
+ const raf = mockRaf()
+ try {
+  let now = 1_000_000_000n
+  const f = fixture({monotonicNs: () => now})
+  const position = (samplePosition: bigint) => f.handlers.get(avatarChannels.position)!(null,
+    {target, samplePosition, observedNs: now, valid: true})
+  f.handlers.get(avatarChannels.prepare)!(null, {target, layouts: layouts24k, version: 3})
+  await f.receive(0n); await f.receive(0n, 'g', 8n)
+  f.messages.length = 0
+  position(880n)
+  await f.receive(1n, 'g', 7n, 1000n)
+  raf.tick()
+  now += 4_000_000n; position(976n)
+  expect(f.messages).toEqual([])
+  now += 1_000_000n; position(1000n)
+  expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n])
+  await f.receive(2n, 'g', 8n, 1024n)
+  now += 1_000_000n; position(1024n)
+  expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n])
+  raf.tick()
+  expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n,2n])
+  await f.bridge.dispose()
+ } finally {raf.restore()}
+})
+
+it('offers an unused visible draw at the projected sample without a second rAF or early receipt', async () => {
+  jest.useFakeTimers()
+  const raf = mockRaf()
+  try {
+    let now = 1_000_000_000n
+    const f = fixture({monotonicNs: () => now})
+    f.handlers.get(avatarChannels.prepare)!(null, {target, layouts: layouts24k, version: 3})
+    await f.receive(0n); await f.receive(0n, 'g', 8n)
+    f.messages.length = 0
+    f.handlers.get(avatarChannels.position)!(null, {target, samplePosition: 1000n, observedNs: now, valid: true})
+    raf.tick()
+    await f.receive(1n,'g',7n,1120n)
+    now += 4_000_000n; jest.advanceTimersByTime(4)
+    expect(submit).not.toHaveBeenCalled()
+    now += 1_000_000n; jest.advanceTimersByTime(1)
+    expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n])
+    await f.receive(2n,'g',8n,1144n)
+    now += 2_000_000n; jest.advanceTimersByTime(2)
+    expect(submit).toHaveBeenCalledTimes(1)
+    raf.tick()
+    expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n,2n])
+    await f.bridge.dispose()
+  } finally {raf.restore(); jest.useRealTimers()}
+})
+
+it.each(['hidden','invalid','retire','dispose','context loss'])('a queued sample cannot draw after %s', async cause => {
+  jest.useFakeTimers()
+  const raf = mockRaf()
+  try {
+    let now = 1_000_000_000n
+    const f = fixture({monotonicNs: () => now})
+    f.handlers.get(avatarChannels.prepare)!(null,{target,layouts:layouts24k,version:3})
+    await f.receive(0n); await f.receive(0n,'g',8n)
+    f.close.mockClear(); f.release.mockClear()
+    f.handlers.get(avatarChannels.position)!(null,{target,samplePosition:1000n,observedNs:now,valid:true})
+    raf.tick()
+    await f.receive(1n,'g',7n,1120n)
+    if (cause==='hidden') f.handlers.get(avatarChannels.visibility)!(null,{hidden:true})
+    if (cause==='invalid') f.handlers.get(avatarChannels.position)!(null,{target,valid:false})
+    if (cause==='retire') await f.retired()
+    if (cause==='dispose') await f.bridge.dispose()
+    if (cause==='context loss') f.canvas.dispatchEvent(new Event('webglcontextlost',{cancelable:true}))
+    now += 6_000_000n; jest.advanceTimersByTime(6)
+    expect(submit).not.toHaveBeenCalled()
+    expect(f.messages.some(([channel])=>channel===avatarChannels.submitted)).toBe(false)
+    await f.bridge.dispose()
+    expect(f.release).toHaveBeenCalledTimes(1)
+  } finally {raf.restore(); jest.useRealTimers()}
+})
+
+it('rechecks audio on early timer dispatch and waits for real progress', async () => {
+  jest.useFakeTimers()
+  const raf = mockRaf()
+  try {
+    let now = 1_000_000_000n
+    const f = fixture({monotonicNs: () => now})
+    f.handlers.get(avatarChannels.prepare)!(null,{target,layouts:layouts24k,version:3})
+    await f.receive(0n); await f.receive(0n,'g',8n)
+    f.messages.length = 0
+    const position = (samplePosition: bigint) => f.handlers.get(avatarChannels.position)!(null,
+      {target,samplePosition,observedNs:now,valid:true})
+    position(1000n); raf.tick()
+    await f.receive(1n,'g',7n,1120n)
+    now += 4_999_999n
+    jest.advanceTimersByTime(5)
+    expect(f.messages).toEqual([])
+    now += 1n
+    position(1120n)
+    expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n])
+    await f.bridge.dispose()
+  } finally {raf.restore();jest.useRealTimers()}
+})
+
+it('a corrected playout anchor postpones a wakeup and ignores stale feedback', async () => {
+  jest.useFakeTimers()
+  const raf = mockRaf()
+  try {
+    let now = 1_000_000_000n
+    const f = fixture({monotonicNs: () => now})
+    f.handlers.get(avatarChannels.prepare)!(null,{target,layouts:layouts24k,version:3})
+    await f.receive(0n); await f.receive(0n,'g',8n)
+    f.messages.length = 0
+    const position = (samplePosition: bigint,observedNs: bigint) =>
+      f.handlers.get(avatarChannels.position)!(null,{target,samplePosition,observedNs,valid:true})
+    position(1000n,now); raf.tick()
+    await f.receive(1n,'g',7n,1120n)
+    now+=3_000_000n; jest.advanceTimersByTime(3)
+    position(1024n,now)
+    position(1120n,now-1n)
+    now+=2_000_000n; jest.advanceTimersByTime(2)
+    expect(f.messages).toEqual([])
+    now+=2_000_000n; jest.advanceTimersByTime(2)
+    expect(f.messages.map(x=>x[1].identity.sequence)).toEqual([1n])
+    await f.bridge.dispose()
+  } finally {raf.restore();jest.useRealTimers()}
+})
+
+it('keeps the pending sample wake when feedback arrives just after the target', async () => {
+  jest.useFakeTimers()
+  const raf = mockRaf()
+  try {
+    let now = 1_000_000_000n
+    const f = fixture({monotonicNs: () => now})
+    f.handlers.get(avatarChannels.prepare)!(null, {target, layouts: layouts24k, version: 3})
+    await f.receive(0n); await f.receive(0n, 'g', 8n)
+    f.messages.length = 0
+    const position = (samplePosition: bigint, observedNs: bigint) =>
+      f.handlers.get(avatarChannels.position)!(null, {target, samplePosition, observedNs, valid: true})
+    position(1000n, now)
+    raf.tick()
+    await f.receive(1n, 'g', 7n, 1304n)
+    // The next 10 ms progress report arrives 3 ms after observation.
+    // The target was 64 samples after that observation, or 2.67 ms.
+    now += 13_000_000n
+    position(1240n, now - 3_000_000n)
+    expect(submit).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(13)
+    expect(f.messages.map(x => x[1].identity.sequence)).toEqual([1n])
+    position(1480n, now + 7_000_000n)
+    raf.tick()
+    expect(submit).toHaveBeenCalledTimes(1)
+    await f.bridge.dispose()
+  } finally { raf.restore(); jest.useRealTimers() }
 })

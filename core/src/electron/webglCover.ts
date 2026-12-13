@@ -15,6 +15,9 @@ export class WebGLCover implements FrameCover {
   private gl: WebGLRenderingContext
   private program?: WebGLProgram
   private texture?: WebGLTexture
+  private activeTexture?: WebGLTexture
+  private stagingPool: WebGLTexture[] = []
+  private staged = new Map<bigint, { texture: WebGLTexture, rowOrigin: number, stagedAtMs: number }>()
   private buffer?: WebGLBuffer
   private shaders: WebGLShader[] = []
   private bottomOrigin: WebGLUniformLocation | null = null
@@ -49,7 +52,7 @@ export class WebGLCover implements FrameCover {
       gl.useProgram(program)
       const buffer = gl.createBuffer(), texture = gl.createTexture()
       if (buffer) this.buffer = buffer
-      if (texture) this.texture = texture
+      if (texture) { this.texture = texture; this.activeTexture = texture }
       if (!buffer || !texture) throw new Error('avatar storage allocation failed')
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
@@ -66,12 +69,87 @@ export class WebGLCover implements FrameCover {
     } catch (error) { this.dispose(); throw error }
   }
 
+  private acquireStagingTexture(): WebGLTexture {
+    const inUse = new Set<WebGLTexture>()
+    if (this.activeTexture) inUse.add(this.activeTexture)
+    for (const entry of this.staged.values()) inUse.add(entry.texture)
+    if (this.texture && !inUse.has(this.texture)) return this.texture
+    for (const candidate of this.stagingPool) {
+      if (!inUse.has(candidate)) return candidate
+    }
+    const gl = this.gl
+    const created = gl.createTexture()
+    if (!created) throw new Error('avatar staging texture allocation failed')
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, created)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    this.stagingPool.push(created)
+    return created
+  }
+
+  stage(allocation: bigint, frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void {
+    try {
+      this.checkFast()
+      if (rowOrigin !== 1 && rowOrigin !== 2) throw new Error('unsupported avatar row orientation')
+      this.staged.delete(allocation)
+      const gl = this.gl
+      const target = this.acquireStagingTexture()
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, target)
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      if (identity) textureDiagnostic(this.diagnostics, 'copy.begin', identity)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame)
+      // Flush texImage2D to the GPU process asynchronously off the T_due path
+      // without stalling the renderer main thread behind MUSA GPU work.
+      // TextureReceiver holds the VideoFrame/imported custody until T_due
+      // (~25-40ms later), and presentStaged/discardStaged fall back to
+      // gl.finish() if released within <12ms of staging.
+      if (typeof gl.flush === 'function') gl.flush()
+      if (identity) textureDiagnostic(this.diagnostics, 'copy.end', identity)
+      this.staged.set(allocation, { texture: target, rowOrigin, stagedAtMs: performance.now() })
+    } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
+  }
+
+  presentStaged(allocation: bigint, identity?: TextureIdentity): void {
+    try {
+      this.checkFast()
+      const entry = this.staged.get(allocation)
+      if (!entry) throw new Error('staged avatar texture missing')
+      this.staged.delete(allocation)
+      const gl = this.gl
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture)
+      gl.uniform1i(this.bottomOrigin, entry.rowOrigin === 2 ? 1 : 0)
+      this.draw(identity)
+      if (performance.now() - entry.stagedAtMs < 12) {
+        gl.finish()
+      } else if (typeof gl.flush === 'function') {
+        gl.flush()
+      }
+      this.activeTexture = entry.texture
+      this.hasImage = true
+    } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
+  }
+
+  discardStaged(allocation: bigint): void {
+    const entry = this.staged.get(allocation)
+    if (!entry) return
+    this.staged.delete(allocation)
+    if (!this.disposed && !this.failed && !this.contextLost && performance.now() - entry.stagedAtMs < 12) {
+      try { this.gl.finish() } catch { /* ignore on discard */ }
+    }
+  }
+
   submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void {
     try {
       this.check()
       if (rowOrigin !== 1 && rowOrigin !== 2) throw new Error('unsupported avatar row orientation')
       const gl = this.gl
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.texture!)
+      const target = this.staged.size === 0 ? this.texture! : this.acquireStagingTexture()
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, target)
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
       if (identity) textureDiagnostic(this.diagnostics, 'copy.begin', identity)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame)
@@ -83,7 +161,7 @@ export class WebGLCover implements FrameCover {
       gl.finish()
       if (identity) textureDiagnostic(this.diagnostics, 'copy.end', identity)
       gl.uniform1i(this.bottomOrigin, rowOrigin === 2 ? 1 : 0)
-      this.draw(identity); this.check(); this.hasImage = true
+      this.draw(identity); this.check(); this.activeTexture = target; this.hasImage = true
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
   }
 
@@ -95,7 +173,12 @@ export class WebGLCover implements FrameCover {
       if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) throw new Error('invalid avatar canvas dimensions')
       if (this.canvas.width !== width) this.canvas.width = width
       if (this.canvas.height !== height) this.canvas.height = height
-      if (this.hasImage) { this.draw(); this.check() }
+      if (this.hasImage) {
+        const gl = this.gl
+        const current = this.activeTexture ?? this.texture
+        if (current) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, current) }
+        this.draw(); this.check()
+      }
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
   }
 
@@ -108,11 +191,15 @@ export class WebGLCover implements FrameCover {
     if (!this.contextLost) {
       const gl = this.gl
       if (this.texture) gl.deleteTexture(this.texture)
+      for (const tex of this.stagingPool) gl.deleteTexture(tex)
       if (this.buffer) gl.deleteBuffer(this.buffer)
       if (this.program) { gl.useProgram(null); gl.deleteProgram(this.program) }
       for (const shader of this.shaders) gl.deleteShader(shader)
     }
     this.texture = undefined
+    this.activeTexture = undefined
+    this.stagingPool = []
+    this.staged.clear()
     this.buffer = undefined
     this.program = undefined
     this.shaders = []; this.hasImage = false
@@ -123,6 +210,9 @@ export class WebGLCover implements FrameCover {
     if (identity) textureDiagnostic(this.diagnostics, 'draw.begin', identity)
     this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4)
     if (identity) textureDiagnostic(this.diagnostics, 'draw.end', identity)
+  }
+  private checkFast() {
+    if (this.failed || this.disposed || this.gl.isContextLost()) throw new Error('avatar WebGL unhealthy')
   }
   private check() {
     if (this.failed || this.disposed || this.gl.isContextLost() || this.gl.getError() !== this.gl.NO_ERROR) throw new Error('avatar WebGL unhealthy')

@@ -24,6 +24,10 @@ function installWindowBridge() {
   const { ipcRenderer, contextBridge } = require('electron')
   let canvas: HTMLCanvasElement | undefined
   let receiver: { resize(width: number, height: number): void, dispose(): Promise<void> } | undefined
+  // The application subscribes here. This is later than main's applied decision
+  // and can be observed even when the app supplies no main-process observer.
+  const traceApplied = process.env.MTAI_TEXTURE_TRACE === '1'
+  let traceTarget: AttachmentKey | undefined
   let observer: ResizeObserver | undefined
   let avatarId: string | undefined, attachmentAvatar: string | undefined, generation: string | undefined
   const listeners = new Set<(event: AvatarMediaEvent) => void>()
@@ -37,6 +41,7 @@ function installWindowBridge() {
   const bridge: AvatarBridge = {
     attach(target) {
       generation = target.generation; attachmentAvatar = target.avatarId
+      if (traceApplied) traceTarget = { sessionId: target.dh2dSessionId, generation, attachment: target.attachment }
       if (!receiver) receiver = installAvatarBridge(ensureCanvas())
       return ipcRenderer.invoke('mtai:avatar:control', { operation: 'attach', target })
     },
@@ -62,6 +67,16 @@ function installWindowBridge() {
   }
   ipcRenderer.on('mtai:avatar:event', (_event: unknown, value: AvatarMediaEvent & { message?: string }) => {
     if (value.generation !== generation) return
+    if (traceTarget && value.type === 'pictureApplied') {
+      try {
+        const performanceMs = performance.now()
+        const monotonicNs = process.hrtime?.bigint?.().toString()
+        console.timeStamp('mtai.texture ' + JSON.stringify({
+          stage: 'picture.callback', identity: { ...traceTarget, sequence: value.sequence.toString() },
+          performanceMs, timeOriginMs: performance.timeOrigin, detail: { monotonicNs },
+        }))
+      } catch { /* Tracing cannot suppress an application event. */ }
+    }
     if ((value.type === 'frameApplied' || value.type === 'pictureApplied') && canvas && (avatarId === undefined || avatarId === attachmentAvatar)) canvas.style.visibility = 'visible'
     const event: AvatarMediaEvent = value.type === 'failed' ? { ...value, error: new Error(value.message ?? 'avatar media failed') } : value
     for (const listener of [...listeners]) notifySubscriber(listener, event)
@@ -111,10 +126,112 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   let receiver: TextureReceiver | undefined, prepared: PrepareAvatar | undefined, disposed = false
   let layout: Layout | undefined
   let refreshId: number | undefined, positionAnchor: PositionAnchor | undefined
+  // If a visible refresh had no eligible picture, a late arrival can use
+  // that unused draw. Future samples still wait for the audio clock.
+  let unusedRefresh = false
   let windowHidden = false
   const isHidden = () => (typeof document !== 'undefined' && document.hidden === true) || windowHidden
+  // A wakeup only offers an unused visible draw. The latest audio anchor
+  // always decides eligibility, including when a callback runs late.
+  let sampleWake: ReturnType<typeof setTimeout> | undefined
+  let sampleWakeToken = 0
+  let scheduledWake: { owner: TextureReceiver, next: bigint, due: bigint } | undefined
+  const subMsChannel = !input?.monotonicNs && typeof MessageChannel === 'function' ? new MessageChannel() : undefined
+  let subMsCallback: (() => void) | undefined
+  if (subMsChannel) {
+    subMsChannel.port1.onmessage = () => {
+      const fn = subMsCallback
+      subMsCallback = undefined
+      fn?.()
+    }
+  }
+  function cancelSampleWake() {
+    sampleWakeToken++
+    if (sampleWake !== undefined) clearTimeout(sampleWake)
+    sampleWake = undefined
+    subMsCallback = undefined
+    scheduledWake = undefined
+  }
+  function scheduleSampleWake() {
+    if (disposed || retirement || contextLost || isHidden() || !unusedRefresh ||
+        !receiver || !monotonicNs || prepared?.version !== 3) return cancelSampleWake()
+    const anchor = positionAnchor
+    const next = receiver.nextPosition()
+    const rate = prepared.layouts[0].sampleRate
+    if (!anchor?.observedNs || anchor.samplePosition <= 0n || next === undefined ||
+        next <= anchor.samplePosition || !Number.isSafeInteger(rate) || rate <= 0) return cancelSampleWake()
+    const hz = BigInt(rate)
+    const due = anchor.observedNs + ((next - anchor.samplePosition) * NS_PER_SECOND + hz - 1n) / hz
+    const now = monotonicNs()
+    const remaining = due - now
+    // Position feedback may run ahead of an already due timer callback.
+    // Leave that wake queued. It rechecks the current receiver, target and
+    // audio anchor before drawing, even if this update moved the clock.
+    if (remaining <= 0n) return
+    if (scheduledWake && scheduledWake.owner === receiver && scheduledWake.next === next && scheduledWake.due === due) return
+    cancelSampleWake()
+    const owner = receiver
+    const token = sampleWakeToken
+    scheduledWake = { owner, next, due }
+    const arm = (prevNow: bigint, allowSubMs: boolean) => {
+      if (sampleWakeToken !== token) return
+      if (disposed || retirement || contextLost || isHidden() || !unusedRefresh ||
+          receiver !== owner || !positionAnchor || owner.nextPosition() !== next) { scheduledWake = undefined; return }
+      const curAnchor = positionAnchor
+      if (!curAnchor.observedNs || curAnchor.samplePosition <= 0n) { scheduledWake = undefined; return }
+      const curDue = curAnchor.observedNs + ((next - curAnchor.samplePosition) * NS_PER_SECOND + hz - 1n) / hz
+      const curNow = monotonicNs()
+      const left = curDue - curNow
+      if (left <= 0n) {
+        scheduledWake = undefined
+        const played = extrapolateSamplePosition(curAnchor, rate, monotonicNs)
+        if (played >= next && owner.refresh(played, curAnchor, monotonicNs, 'sample')) {
+          unusedRefresh = false
+        }
+        return
+      }
+      // On the real monotonic clock, wake ~3ms early via coarse setTimeout,
+      // refine with 1ms setTimeout, and finish the final <=1.2ms via
+      // non-blocking MessageChannel hops for sub-ms 40.00ms cadence.
+      if (subMsChannel && allowSubMs && left <= 1_200_000n) {
+        subMsCallback = () => arm(curNow, true)
+        subMsChannel.port2.postMessage(null)
+        return
+      }
+      const delayMs = subMsChannel
+        ? (left > 4_500_000n
+          ? Math.max(1, Number((left - 4_000_000n) / 1_000_000n))
+          : (left > 1_200_000n ? 1 : Number((left + 999_999n) / 1_000_000n)))
+        : Number((left + 999_999n) / 1_000_000n)
+      const wake = setTimeout(() => {
+        if (sampleWake !== wake || sampleWakeToken !== token) return
+        sampleWake = undefined
+        if (disposed || retirement || contextLost || isHidden() || !unusedRefresh ||
+            receiver !== owner || !positionAnchor || owner.nextPosition() !== next) { scheduledWake = undefined; return }
+        const afterNow = monotonicNs()
+        const latestAnchor = positionAnchor
+        const played = extrapolateSamplePosition(latestAnchor, rate, monotonicNs)
+        if (played >= next) {
+          scheduledWake = undefined
+          if (owner.refresh(played, latestAnchor, monotonicNs, 'sample')) {
+            unusedRefresh = false
+          }
+          return
+        }
+        if (subMsChannel && afterNow > curNow) {
+          arm(curNow, true)
+        } else {
+          scheduledWake = undefined
+        }
+      }, delayMs)
+      sampleWake = wake
+    }
+    arm(now, Boolean(subMsChannel))
+  }
   const visibility = (_event: unknown, value: { hidden?: boolean }) => {
+    cancelSampleWake()
     windowHidden = value?.hidden === true
+    unusedRefresh = false
     if (windowHidden && prepared?.version === 3 && positionAnchor !== undefined && receiver && !disposed && !retirement) {
       receiver.retireOverdue(positionAnchor.samplePosition)
     }
@@ -123,14 +240,19 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     refreshId = undefined
     if (!receiver || disposed || retirement) return
     if (positionAnchor !== undefined) {
-      receiver.refresh(extrapolateSamplePosition(positionAnchor, prepared?.layouts[0].sampleRate, monotonicNs))
+      const drew = receiver.refresh(extrapolateSamplePosition(positionAnchor, prepared?.layouts[0].sampleRate, monotonicNs),
+        positionAnchor, monotonicNs)
+      unusedRefresh = !drew && !isHidden()
+      scheduleSampleWake()
     }
     refreshId = requestAnimationFrame(refresh)
   }
   const position = (_event: unknown, value: { target: AttachmentKey, samplePosition: bigint, valid: boolean, observedNs?: bigint }) => {
     if (disposed || retirement || prepared?.version !== 3 || !same(value.target, prepared.target)) return
     if (!value.valid) {
+      cancelSampleWake()
       positionAnchor = undefined
+      unusedRefresh = false
       return
     }
     const observedNs = typeof value.observedNs === 'bigint' && value.observedNs > 0n ? value.observedNs : undefined
@@ -141,14 +263,23 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     }
     positionAnchor = { samplePosition: value.samplePosition, observedNs }
     if (isHidden() && receiver) {
+      unusedRefresh = false
       receiver.retireOverdue(positionAnchor.samplePosition)
+    } else if (receiver && unusedRefresh && !contextLost && positionAnchor.observedNs !== undefined) {
+      // A previously queued picture can become due on confirmed playout
+      // progress before the next animation callback. Do not project forward.
+      if (receiver.refresh(positionAnchor.samplePosition, positionAnchor, monotonicNs, 'position')) {
+        unusedRefresh = false
+      }
     }
+    scheduleSampleWake()
   }
   let graphicsTarget: AttachmentKey | undefined
   let contextLost = false
   let retirement: Promise<void> | undefined
   const onContextLost = (event: Event) => {
     event.preventDefault()
+    cancelSampleWake()
     contextLost = true
   }
   const onContextRestored = () => {
@@ -166,6 +297,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     if (receiver) { fail(new Error('avatar receiver replacement requires joined retirement')); return }
     retirement = undefined
     positionAnchor = undefined
+    unusedRefresh = false
     prepared = value; layout = value.layouts[0]
     // Retiring the receiver leaves the canvas in place. If a device or manual
     // retry reaches prepare before restoration, the new target owns the loss.
@@ -185,8 +317,9 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   }
   const closeReceiver = () => {
     if (retirement) return retirement
+    cancelSampleWake()
     if (refreshId !== undefined) cancelAnimationFrame(refreshId)
-    refreshId = undefined; positionAnchor = undefined
+    refreshId = undefined; positionAnchor = undefined; unusedRefresh = false
     const owned = receiver
     retirement = Promise.resolve().then(async () => {
       await owned?.close()
@@ -202,7 +335,10 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
   ports.ipc.on(avatarChannels.visibility, visibility)
   ports.ipc.on(avatarChannels.prepare, prepare); ports.ipc.on(avatarChannels.retire, retire)
   ports.sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, message) => {
-    if (message.identity.sequence !== 0n) textureDiagnostic(diagnostics, 'receiver.entry', message.identity)
+    if (diagnostics && message.identity.sequence !== 0n) {
+      textureDiagnostic(diagnostics, 'receiver.entry', message.identity,
+        typeof message.samplePosition === 'bigint' ? { samplePosition: message.samplePosition.toString() } : {}, monotonicNs)
+    }
     if (!prepared || disposed || !same(message.identity, prepared.target)) { importedSharedTexture.release(); return }
     if (message.identity.sequence === 0n) {
       // Actual allocation import acceptance, not FRAME1 or a healthy playback
@@ -213,10 +349,19 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
       return
     }
     if (!receiver) { importedSharedTexture.release(); return }
-    receiver.receive(importedSharedTexture, message)
-    if (prepared.version === 3 && positionAnchor !== undefined && isHidden() && !disposed && !retirement) {
-      receiver.retireOverdue(positionAnchor.samplePosition)
+    receiver.receive(importedSharedTexture, message, false, !isHidden() && !contextLost)
+    if (prepared.version === 3 && positionAnchor !== undefined && !disposed && !retirement) {
+      if (isHidden()) {
+        unusedRefresh = false
+        receiver.retireOverdue(positionAnchor.samplePosition)
+      } else if (!contextLost && unusedRefresh && typeof message.samplePosition === 'bigint') {
+        const sample = extrapolateSamplePosition(positionAnchor, prepared.layouts[0].sampleRate, monotonicNs)
+        if (message.samplePosition <= sample && receiver.refresh(sample, positionAnchor, monotonicNs, 'arrival')) {
+          unusedRefresh = false
+        }
+      }
     }
+    scheduleSampleWake()
   })
   return {
     resize(width: number, height: number) {
@@ -232,6 +377,7 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
       ports.ipc.removeListener(avatarChannels.position, position)
       ports.ipc.removeListener(avatarChannels.visibility, visibility)
       ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
+      subMsChannel?.port1.close(); subMsChannel?.port2.close()
       await closeReceiver(); cover.dispose()
     },
   }

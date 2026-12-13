@@ -265,3 +265,23 @@ it('rejects Electron-unrepresentable layout fields rather than narrowing', () =>
   expect(() => fixture({}, { ...layout, extent: 9007199254740993n })).toThrow('representable')
   expect(() => fixture({}, { ...layout, offset: -1n })).toThrow()
 })
+
+it('traces only healthy v3 applications, separately from unseen releases', async () => {
+  const events: TextureDiagnostic[] = []
+  const pictureApplied = jest.fn()
+  const f = fixture({ pictureApplied, pictureReleased: jest.fn() }, layout, event => events.push(event))
+  const first = f.output.publishPicture({ kind: 'picture', target, sequence: 1n, allocation: 7n, samplePosition: 500n })
+  f.output.submitted(identity(f), true, 95n)
+  expect(pictureApplied).not.toHaveBeenCalled()
+  f.transfers[0].resolve()
+  await first
+  f.references[0]()
+  const second = f.output.publishPicture({ kind: 'picture', target, sequence: 2n, allocation: 8n, samplePosition: 800n })
+  f.output.retiredUnseen(identity(f, 1))
+  f.transfers[1].resolve()
+  await second
+  f.references[1]()
+  expect(events.filter(e => e.stage === 'picture.applied').map(e => e.identity)).toEqual([identity(f)])
+  expect(pictureApplied).toHaveBeenCalledTimes(1)
+  await f.output.close()
+})

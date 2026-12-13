@@ -200,6 +200,7 @@ export class TextureOutput {
         if (!publication.sent || !publication.released || publication.receipt === undefined) return
         if (!publication.applied && publication.receipt > 0n) {
           publication.applied = true
+          textureDiagnostic(this.diagnostics, 'picture.applied', publication.identity, {}, this.monotonicNs)
           this.events.pictureApplied!(publication.identity)
         }
         if (this.healthy && !this.closing && publication.references && !publication.acked) {

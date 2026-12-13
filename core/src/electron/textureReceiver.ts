@@ -4,13 +4,19 @@ import { validateLayoutPair } from '../voice/localMediaState'
 import type { AttachmentKey, Layout } from '../voice/localMediaProtocol'
 
 export interface ImportedVideo { getVideoFrame(): VideoFrame, release(): void }
-export interface FrameCover { submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void, checkReady?(): void }
+export interface FrameCover {
+  submit(frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void
+  checkReady?(): void
+  stage?(allocation: bigint, frame: VideoFrame, rowOrigin: number, identity?: TextureIdentity): void
+  presentStaged?(allocation: bigint, identity?: TextureIdentity): void
+  discardStaged?(allocation: bigint): void
+}
 export interface ReceiverEvents {
   submitted(identity: TextureIdentity): void
   retiredUnseen?(identity: TextureIdentity): void
   failed(error: Error): void
 }
-type ReadyPicture = { imported: ImportedVideo, message: TextureMessage, position: bigint }
+type ReadyPicture = { imported: ImportedVideo, message: TextureMessage, position: bigint, staged?: boolean }
 const errorOf = (value: unknown) => value instanceof Error ? value : new Error(String(value))
 
 /** Electron delivers each transfer on the renderer loop. VideoFrame.close and
@@ -22,6 +28,7 @@ export class TextureReceiver {
   private sequence = 0n
   private ready = new Map<bigint, ReadyPicture>()
   private displayedPosition = -1n
+  private previousRefresh?: { sample: bigint, ns: bigint }
   private active = false
   private closed = false
   private healthy = true
@@ -44,7 +51,7 @@ export class TextureReceiver {
     this.receive(imported, message, true)
   }
 
-  receive(imported: ImportedVideo, message: TextureMessage, bootstrap = false): void {
+  receive(imported: ImportedVideo, message: TextureMessage, bootstrap = false, stageEarly = false): void {
     const id = message.identity
     const layout = this.layouts.get(id.allocation)
     if (this.closed || !this.healthy || id.sessionId !== this.target.sessionId || id.generation !== this.target.generation
@@ -59,15 +66,48 @@ export class TextureReceiver {
     }
     if (!bootstrap) this.sequence = id.sequence
     if (!bootstrap && this.version === 3) {
+      if (stageEarly && this.cover.stage && this.cover.presentStaged) {
+        this.stageEarlyPicture(imported, message, layout)
+        return
+      }
       this.ready.set(id.allocation, { imported, message, position: message.samplePosition! })
       return
     }
     this.submit(imported, message, layout, bootstrap)
   }
 
-  /** Called on a display refresh with the most recent usable output sample. */
-  refresh(outputSample: bigint): void {
-    if (this.closed || !this.healthy) return
+  /** Earliest still-pending audio position. Does not acquire or retire a picture. */
+  nextPosition(): bigint | undefined {
+    let next: bigint | undefined
+    if (!this.closed && this.healthy) {
+      for (const { position } of this.ready.values()) {
+        if (position > this.displayedPosition && (next === undefined || position < next)) next = position
+      }
+    }
+    return next
+  }
+
+  /** Stage any queued unstaged v3 pictures off the T_due presentation window. */
+  stagePending(): void {
+    if (this.closed || !this.healthy || !this.cover.stage) return
+    for (const picture of [...this.ready.values()]) {
+      if (picture.staged || this.closed || !this.healthy) continue
+      const layout = this.layouts.get(picture.message.identity.allocation)
+      if (!layout) continue
+      this.ready.delete(picture.message.identity.allocation)
+      this.stageEarlyPicture(picture.imported, picture.message, layout)
+    }
+  }
+
+  /** Select a due picture using the current output sample. Report whether the draw was consumed. */
+  refresh(outputSample: bigint, anchor?: { samplePosition: bigint, observedNs?: bigint },
+    monotonicNs?: () => bigint, trigger: 'refresh' | 'arrival' | 'position' | 'sample' = 'refresh'): boolean {
+    if (this.closed || !this.healthy) return false
+    const previous = this.previousRefresh
+    if (this.diagnostics && monotonicNs && trigger === 'refresh') {
+      try { this.previousRefresh = { sample: outputSample, ns: monotonicNs() } }
+      catch { this.previousRefresh = undefined }
+    }
     let newest: ReadyPicture | undefined
     for (const picture of this.ready.values()) {
       if (picture.position > this.displayedPosition && picture.position <= outputSample &&
@@ -77,13 +117,25 @@ export class TextureReceiver {
     for (const picture of this.ready.values()) {
       if (picture === newest || picture.position > through) continue
       this.ready.delete(picture.message.identity.allocation)
-      if (!this.releaseUnseen(picture.imported, picture.message.identity)) return
+      if (picture.staged) this.cover.discardStaged?.(picture.message.identity.allocation)
+      if (!this.releaseUnseen(picture.imported, picture.message.identity)) return false
     }
-    if (!newest || this.closed || !this.healthy) return
-    const { imported, message, position } = newest
+    if (!newest || this.closed || !this.healthy) return false
+    const { imported, message, position, staged } = newest
     this.ready.delete(message.identity.allocation)
     this.displayedPosition = position
-    this.submit(imported, message, this.layouts.get(message.identity.allocation)!, false)
+    if (this.diagnostics) textureDiagnostic(this.diagnostics, 'picture.eligible', message.identity, {
+      ...(trigger !== 'refresh' ? { trigger } : {}), samplePosition: position.toString(), outputSample: outputSample.toString(),
+      ...(previous && { previousRefreshSample: previous.sample.toString(), previousRefreshNs: previous.ns.toString() }),
+      ...(anchor && { confirmedSample: anchor.samplePosition.toString() }),
+      ...(anchor?.observedNs !== undefined && { observedNs: anchor.observedNs.toString() }),
+    }, monotonicNs)
+    if (staged && this.cover.presentStaged) {
+      this.presentStaged(imported, message)
+    } else {
+      this.submit(imported, message, this.layouts.get(message.identity.allocation)!, false)
+    }
+    return true
   }
 
   /** Called when no display refresh is running (e.g. hidden/minimized window)
@@ -93,6 +145,7 @@ export class TextureReceiver {
     for (const picture of [...this.ready.values()]) {
       if (picture.position > outputSample) continue
       this.ready.delete(picture.message.identity.allocation)
+      if (picture.staged) this.cover.discardStaged?.(picture.message.identity.allocation)
       if (picture.position > this.displayedPosition) this.displayedPosition = picture.position
       if (!this.releaseUnseen(picture.imported, picture.message.identity)) return
     }
@@ -104,10 +157,69 @@ export class TextureReceiver {
       const error = errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error); return false
     }
     if (identity && !this.closed && this.healthy) {
+      textureDiagnostic(this.diagnostics, 'picture.unseen', identity)
       try { this.events.retiredUnseen!(identity) }
       catch (caught) { this.fail(errorOf(caught)); return false }
     }
     return true
+  }
+
+  private stageEarlyPicture(imported: ImportedVideo, message: TextureMessage, layout: Layout): void {
+    if (this.uncertain.length) {
+      try { imported.release() } catch (caught) { this.uncertain.push({ imported, error: errorOf(caught) }) }
+      return
+    }
+    this.active = true
+    let frame: VideoFrame | undefined, error: Error | undefined
+    const id = message.identity
+    try {
+      textureDiagnostic(this.diagnostics, 'receiver.validated', id)
+      frame = imported.getVideoFrame()
+      if (frame.displayWidth !== layout.width || frame.displayHeight !== layout.height) throw new Error('unexpected texture dimensions')
+      this.cover.stage!(id.allocation, frame, message.rowOrigin, id)
+    } catch (caught) { error = errorOf(caught); this.fail(error) }
+    try { if (frame) { frame.close(); frame = undefined } }
+    catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, frame, error }); this.fail(error) }
+    if (error || this.closed || !this.healthy) {
+      this.cover.discardStaged?.(id.allocation)
+      try { imported.release() }
+      catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error) }
+    } else {
+      this.ready.set(id.allocation, { imported, message, position: message.samplePosition!, staged: true })
+    }
+    this.active = false
+    if (this.pendingClose) {
+      if (this.uncertain.length) this.pendingClose.reject(this.uncertain[0].error)
+      else this.pendingClose.resolve()
+    }
+  }
+
+  private presentStaged(imported: ImportedVideo, message: TextureMessage): void {
+    if (this.uncertain.length) {
+      this.cover.discardStaged?.(message.identity.allocation)
+      try { imported.release() } catch (caught) { this.uncertain.push({ imported, error: errorOf(caught) }) }
+      return
+    }
+    this.active = true
+    let error: Error | undefined
+    try {
+      this.cover.presentStaged!(message.identity.allocation, message.identity)
+    } catch (caught) {
+      this.cover.discardStaged?.(message.identity.allocation)
+      error = errorOf(caught); this.fail(error)
+    }
+    try { imported.release() }
+    catch (caught) { error ??= errorOf(caught); this.uncertain.push({ imported, error }); this.fail(error) }
+    if (!error && this.healthy && !this.closed) {
+      textureDiagnostic(this.diagnostics, 'submission.healthy', message.identity)
+      try { this.events.submitted(Object.freeze({ ...message.identity })) }
+      catch (caught) { error = errorOf(caught); this.fail(error) }
+    }
+    this.active = false
+    if (this.pendingClose) {
+      if (this.uncertain.length) this.pendingClose.reject(this.uncertain[0].error)
+      else this.pendingClose.resolve()
+    }
   }
 
   private submit(imported: ImportedVideo, message: TextureMessage, layout: Layout, bootstrap: boolean): void {
@@ -152,7 +264,10 @@ export class TextureReceiver {
     let resolve!: () => void, reject!: (error: Error) => void
     const promise = new Promise<void>((a, b) => { resolve = a; reject = b })
     this.pendingClose = { promise, resolve, reject }
-    for (const { imported } of this.ready.values()) this.releaseUnseen(imported)
+    for (const picture of this.ready.values()) {
+      if (picture.staged) this.cover.discardStaged?.(picture.message.identity.allocation)
+      this.releaseUnseen(picture.imported)
+    }
     this.ready.clear()
     if (!this.active) {
       if (this.uncertain.length) reject(this.uncertain[0].error)

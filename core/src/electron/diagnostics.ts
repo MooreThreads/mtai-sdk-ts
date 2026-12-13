@@ -1,6 +1,7 @@
 import type { TextureIdentity } from './mainTexture'
 
 export type TextureDiagnosticStage = 'eligible' | 'submission.receipt' | 'import.begin' | 'import.end'
+  | 'picture.received' | 'picture.eligible' | 'picture.applied' | 'picture.unseen'
   | 'transfer.begin' | 'transfer.end' | 'receiver.entry' | 'receiver.validated'
   | 'copy.begin' | 'copy.end' | 'draw.begin' | 'draw.end' | 'submission.healthy'
   | 'references.released' | 'main.release.complete' | 'reuse.send.begin' | 'reuse.send.end'
