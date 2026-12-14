@@ -3,6 +3,8 @@
 #include "pcm_custody.h"
 #include "output_position.h"
 #include <pipewire/pipewire.h>
+#include <spa/param/audio/raw.h>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -57,7 +59,8 @@ class PipewireOutput {
   static void processing(void*) noexcept;
   static void drained(void*) noexcept;
   static pw_stream_events callbacks();
-  Target target_;Layout layout_;uint32_t output_channels_=0;
+  Target target_;Layout layout_;uint32_t output_channels_=0;uint32_t upsample_factor_=1;uint32_t output_rate_=0;
+  std::array<int16_t, SPA_AUDIO_MAX_CHANNELS> prev_samples_{};bool has_prev_sample_=false;
   PcmCustody::Notify notify_;void* notify_data_;
   pw_thread_loop* loop_=nullptr;pw_stream* stream_=nullptr;spa_source* completion_event_=nullptr;
   std::unique_ptr<PcmCustody> custody_;

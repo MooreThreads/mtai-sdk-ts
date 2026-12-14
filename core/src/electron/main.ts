@@ -3,6 +3,7 @@ import { notifySubscriber } from '../events'
 import type { AvatarAttachment, AvatarMediaEvent, AvatarMediaHost } from '../voice/avatarMediaHost'
 import type { AttachmentKey, Layout } from '../voice/localMediaProtocol'
 import { AttachmentRuntime, type AvatarNative } from './attachmentRuntime'
+import { prewarmTimelineWorker, type StandbyTimelineWorker } from './timelineWorkerHost'
 import type { SharedTextures, TextureIdentity } from './mainTexture'
 import { avatarChannels } from './preload'
 const controlChannel = 'mtai:avatar:control'
@@ -43,6 +44,10 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   let documentReady = wait(); documentReady.resolve()
   let retirement: Promise<void> | undefined
   let revision = 0, pendingRevision: number | undefined, requestedGeneration: string | undefined
+  let standbyWorker: StandbyTimelineWorker | undefined
+  if (native.localMediaVersion === 3 && options.nativeAddonPath) {
+    try { standbyWorker = prewarmTimelineWorker(options.nativeAddonPath) } catch { standbyWorker = undefined }
+  }
   const emit = (event: AvatarMediaEvent) => {
     if (!destinationDestroyed) {
       try { window.webContents.send(eventChannel, event.type === 'failed' ? { ...event, error: undefined, message: event.error.message } : event) }
@@ -177,7 +182,8 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
   ports.ipcMain.handle?.(controlChannel, control)
   async function dispose() {
     disposed = true; ++revision
-    await closeCurrent()
+    await Promise.allSettled([closeCurrent(), standbyWorker?.dispose()])
+    standbyWorker = undefined
     ports.ipcMain.removeHandler?.(controlChannel)
     for (const [channel, handler] of handlers) ports.ipcMain.removeListener(channel, handler)
     window.webContents.removeListener('did-start-navigation', navigating); window.webContents.removeListener('dom-ready', committed)
@@ -221,7 +227,8 @@ export function installAvatarHost(window: AvatarWindow, options: { socketPath: s
         },
       }
       runtime = new AttachmentRuntime(attachment, options.socketPath, native, ports.sharedTexture, destination, emit, options.diagnostics, options.nativeAddonPath,
-        () => { void closeCurrent().catch(error => emit({ type: 'failed', generation: attachment.generation, error })) })
+        () => { void closeCurrent().catch(error => emit({ type: 'failed', generation: attachment.generation, error })) },
+        () => standbyWorker?.claim())
       return runtime.attach()
     },
     async stop(request) {

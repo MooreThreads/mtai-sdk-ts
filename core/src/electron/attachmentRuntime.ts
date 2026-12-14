@@ -1,3 +1,4 @@
+import type { Worker } from 'node:worker_threads'
 import { TimelineWorkerHost } from './timelineWorkerHost'
 import { textureDiagnostic, type TextureDiagnosticObserver } from './diagnostics'
 import type { AvatarAttachment, AvatarMediaEvent } from '../voice/avatarMediaHost'
@@ -66,6 +67,7 @@ export class AttachmentRuntime {
   private closeAttempt?: Promise<void>
   private preparationImport?: ReturnType<SharedTextures['importSharedTexture']>
   private audioAcceptance?: ReturnType<typeof deferred>
+  private v3AudioReady?: ReturnType<typeof deferred>
   private preparationReferences?: ReturnType<typeof deferred>
   private textureRetirement?: Promise<void>
   private pendingStops = new Map<string, ReturnType<typeof deferred>>()
@@ -73,7 +75,8 @@ export class AttachmentRuntime {
   constructor(readonly attachment: AvatarAttachment, private socketPath: string,
     private native: AvatarNative, private textures: SharedTextures, private destination: TextureDestination,
     private emit: (event: AvatarMediaEvent) => void, private diagnostics?: TextureDiagnosticObserver,
-    private nativeAddonPath?: string, private onEnd?: () => void) {
+    private nativeAddonPath?: string, private onEnd?: () => void,
+    private claimPrewarmedWorker?: () => Worker | undefined) {
     this.version = attachment.localMediaVersion ?? 2
     if (this.version === 3 && native.localMediaVersion !== 3) throw new Error('native timeline playback unavailable')
     this.target = Object.freeze({ sessionId: attachment.dh2dSessionId, generation: attachment.generation, attachment: attachment.attachment })
@@ -85,15 +88,19 @@ export class AttachmentRuntime {
       if (this.version === 3) {
         if (!this.nativeAddonPath || !this.native.claimAllocation || !this.destination.outputPosition)
           throw new Error('timeline audio worker unavailable')
+        this.v3AudioReady = deferred()
+        void this.v3AudioReady.promise.catch(() => {})
+        this.audioAcceptance = this.v3AudioReady
         this.connection = new TimelineWorkerHost(this.socketPath, this.nativeAddonPath, this.target,
           this.native.claimAllocation, event => {
             if (this.closing) return
             try {
               if (event.type === 'position') this.destination.outputPosition!(this.target, event.samplePosition, event.valid, event.observedNs)
+              else if (event.type === 'audioReady') this.v3AudioReady?.resolve()
               else if (event.type === 'ended') this.onEnd?.()
               else this.receive(event)
             } catch (error) { this.fail(errorOf(error)) }
-          })
+          }, this.claimPrewarmedWorker?.())
       } else {
         const request = encodeLocalMedia({ kind: 'attach', target: this.target })
         this.connection = this.native.createConnection(this.socketPath, buffer(request), event => this.receive(event), 2)
@@ -192,25 +199,31 @@ export class AttachmentRuntime {
   private async prepare() {
     const pair = [...this.allocations.values()]
     const layouts: [Layout, Layout] = [pair[0].layout, pair[1].layout]
-    const audio = deferred(); this.audioAcceptance = audio
+    const audio = this.version === 3 && this.v3AudioReady ? this.v3AudioReady : deferred()
+    this.audioAcceptance = audio
     // Native construction can throw before Promise.all installs its handlers.
     // Observe cancellation/failure now; preparation still reports the original
     // factory error, and successful construction joins audio acceptance below.
     void audio.promise.catch(() => {})
-    if (this.version === 3) {
-      // The worker publishes its two layouts only after actual device acceptance.
-      audio.resolve()
-    } else this.playback = this.native.createPlayback([buffer(pair[0].wire), buffer(pair[1].wire)], event => {
-      if (this.closing) return
-      if (event.type === 'audioReady') audio.resolve()
-      if (event.type === 'failed') { const error = new Error(event.message ?? 'avatar audio failed'); audio.reject(error); this.fail(error) }
-    }, this.version)
-    // Install both waits before awaiting either, avoiding an unhandled audio
-    // failure while the receiver's actual graphics preparation is in progress.
-    await Promise.all([audio.promise, Promise.resolve().then(() => {
+    if (this.version !== 3) {
+      this.playback = this.native.createPlayback([buffer(pair[0].wire), buffer(pair[1].wire)], event => {
+        if (this.closing) return
+        if (event.type === 'audioReady') audio.resolve()
+        if (event.type === 'failed') { const error = new Error(event.message ?? 'avatar audio failed'); audio.reject(error); this.fail(error) }
+      }, this.version)
+    }
+    const prepareReceiver = () => {
       if (this.closing) throw new Error('attachment retired')
       return this.destination.prepare(this.target, layouts, this.version)
-    })])
+    }
+    if (this.version === 3) {
+      // Overlap worker PipeWire audioReady with renderer WebGL prepare + 2x SharedTexture bootstrap.
+      await Promise.resolve().then(prepareReceiver)
+    } else {
+      // Install both waits before awaiting either, avoiding an unhandled audio
+      // failure while the receiver's actual graphics preparation is in progress.
+      await Promise.all([audio.promise, Promise.resolve().then(prepareReceiver)])
+    }
     if (this.closing) return
     // An import-only bootstrap validates the real exported allocation/receiver
     // independently of FRAME1. It neither copies unproduced pixels nor anchors
@@ -251,6 +264,9 @@ export class AttachmentRuntime {
     }
     finally { this.preparationImport.release(); this.preparationImport = undefined }
     await references.promise
+    }
+    if (this.version === 3) {
+      await audio.promise
     }
     if (this.closing) return
     // No FRAME can be accepted until READY. Carry stop debt into the actual

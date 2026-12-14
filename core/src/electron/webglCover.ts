@@ -65,7 +65,7 @@ export class WebGLCover implements FrameCover {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texture); gl.uniform1i(image, 0)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-      this.check()
+      this.checkFast()
     } catch (error) { this.dispose(); throw error }
   }
 
@@ -165,11 +165,11 @@ export class WebGLCover implements FrameCover {
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
   }
 
-  checkReady(): void { this.check() }
+  checkReady(): void { this.checkFast() }
 
   resize(width: number, height: number): void {
     try {
-      this.check()
+      this.checkFast()
       if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) throw new Error('invalid avatar canvas dimensions')
       if (this.canvas.width !== width) this.canvas.width = width
       if (this.canvas.height !== height) this.canvas.height = height
@@ -177,7 +177,7 @@ export class WebGLCover implements FrameCover {
         const gl = this.gl
         const current = this.activeTexture ?? this.texture
         if (current) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, current) }
-        this.draw(); this.check()
+        this.draw(); this.checkFast()
       }
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error }
   }

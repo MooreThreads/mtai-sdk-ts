@@ -369,9 +369,42 @@ it('falls back to event direction when AvatarWindow omits isMinimized and isVisi
  f.windowHandlers.get('hide')!()
  f.windowHandlers.get('restore')!()
  f.windowHandlers.get('show')!()
- expect(f.sent.filter(([ch]) => ch === avatarChannels.visibility)).toEqual([
-  [avatarChannels.visibility, { hidden: true }],
-  [avatarChannels.visibility, { hidden: false }],
- ])
- await f.host.dispose()
-})
+  expect(f.sent.filter(([ch]) => ch === avatarChannels.visibility)).toEqual([
+   [avatarChannels.visibility, { hidden: true }],
+   [avatarChannels.visibility, { hidden: false }],
+  ])
+  await f.host.dispose()
+ })
+
+ it('prewarms one v3 standby timeline worker, claims it on first attach, and disposes unused standby on host dispose', async () => {
+  mockWorkers.length = 0
+  const native: AvatarNative = {
+   localMediaVersion: 3,
+   claimAllocation: () => ({ fd: 43, close: jest.fn() }),
+   createConnection: jest.fn(),
+   createPlayback: jest.fn(),
+   monotonicNs: () => 123n,
+  }
+  const contents = { mainFrame: {}, send: jest.fn(), on: jest.fn(), removeListener: jest.fn() }
+  const window: AvatarWindow = { webContents: contents, on: jest.fn(), removeListener: jest.fn() }
+  const ports: MainPorts = {
+   ipcMain: { handle: jest.fn(), removeHandler: jest.fn(), on: jest.fn(), removeListener: jest.fn() },
+   sharedTexture: { importSharedTexture: options => ({ release: () => options.allReferencesReleased() }), sendSharedTexture: jest.fn(async () => {}) },
+  }
+  const host1 = installAvatarHost(window, { socketPath: '/trusted', nativeAddonPath: '/trusted/native.node' }, ports, native)
+  expect(mockWorkers).toHaveLength(1)
+  const attaching = host1.attach({ ...attachment, localMediaVersion: 3 })
+  await tick()
+  // Claimed the standby worker instead of spawning a second one.
+  expect(mockWorkers).toHaveLength(1)
+  expect(mockWorkers[0].postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'start', socketPath: '/trusted', target }))
+  mockWorkers[0].emit('message', { type: 'attached' })
+  await attaching
+  await host1.dispose()
+
+  mockWorkers.length = 0
+  const host2 = installAvatarHost(window, { socketPath: '/trusted', nativeAddonPath: '/trusted/native.node' }, ports, native)
+  expect(mockWorkers).toHaveLength(1)
+  await host2.dispose()
+  expect(mockWorkers[0].postMessage).toHaveBeenCalledWith({ type: 'close' })
+ })

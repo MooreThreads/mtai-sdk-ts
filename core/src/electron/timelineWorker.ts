@@ -3,13 +3,20 @@ import type { AvatarNative, ConnectionEvent, NativeConnection, NativePlayback } 
 import { decodeLocalMedia, encodeLocalMedia, type AttachmentKey } from '../voice/localMediaProtocol'
 
 export interface TimelineStart { socketPath: string, nativeAddonPath: string, target: AttachmentKey, token: string }
-export type TimelineCommand = { type: 'accept', allocation: bigint } | { type: 'control', wire: Uint8Array } | { type: 'close' }
-export type TimelineNotice = { type: 'layout' | 'picture', wire: Uint8Array } | { type: 'attached' } | { type: 'closed', drained: boolean }
+export interface TimelineStandby { standby: true, nativeAddonPath: string }
+export type TimelineWorkerInit = TimelineStart | TimelineStandby
+export type TimelineCommand =
+  | { type: 'start', socketPath: string, target: AttachmentKey, token: string }
+  | { type: 'accept', allocation: bigint }
+  | { type: 'control', wire: Uint8Array }
+  | { type: 'close' }
+export type TimelineNotice = { type: 'layout' | 'picture', wire: Uint8Array } | { type: 'audioReady' | 'attached' } | { type: 'closed', drained: boolean }
   | { type: 'position', samplePosition: bigint, observedNs: bigint, valid: boolean } | { type: 'failed' | 'closeFailed', message: string }
 
 const port = parentPort!
-const start: TimelineStart = workerData
-const native: AvatarNative = require(start.nativeAddonPath)
+const init: TimelineWorkerInit = workerData
+const native: AvatarNative = require(init.nativeAddonPath)
+let start: TimelineStart | undefined = 'standby' in init ? undefined : init
 const layouts: Buffer[] = []
 const post = (event: TimelineNotice) => port.postMessage(event)
 let connection: NativeConnection | undefined, playback: NativePlayback | undefined
@@ -23,7 +30,7 @@ function fail(error: unknown) {
   }
 }
 function receive(event: ConnectionEvent) {
-  if (closing || failed) return
+  if (closing || failed || !start) return
   try {
     switch (event.type) {
       case 'layout': {
@@ -33,17 +40,20 @@ function receive(event: ConnectionEvent) {
         connection.offerAllocation(start.token, layout.allocation)
         layouts.push(wire)
         if (layouts.length === 2) {
+          // Publish layouts immediately so main/GPU preparation overlaps PipeWire audioReady.
+          for (const item of layouts) post({ type: 'layout', wire: item })
+          const activeStart = start
           playback = native.createPlayback([layouts[0], layouts[1]], audioEvent => {
             if (closing || failed) return
             try {
               if (audioEvent.type === 'audioReady') {
-                for (const item of layouts) post({ type: 'layout', wire: item })
+                post({ type: 'audioReady' })
               } else if (audioEvent.type === 'outputPosition') {
                 const { samplePosition, observedNs, valid } = audioEvent
                 if (typeof samplePosition !== 'bigint' || typeof observedNs !== 'bigint' || typeof valid !== 'boolean')
                   throw new Error('invalid timeline output observation')
                 // A live producer still needs the device position after EOS.
-                if (!peerEnded) connection!.sendControl(Buffer.from(encodeLocalMedia({ kind: 'outputPosition', target: start.target, samplePosition, observedNs, valid }, 3)))
+                if (!peerEnded) connection!.sendControl(Buffer.from(encodeLocalMedia({ kind: 'outputPosition', target: activeStart.target, samplePosition, observedNs, valid }, 3)))
                 post({ type: 'position', samplePosition, observedNs, valid })
               } else if (audioEvent.type === 'failed') fail(audioEvent.message ?? 'avatar audio failed')
               else if (audioEvent.type === 'drained') {
@@ -68,11 +78,16 @@ function receive(event: ConnectionEvent) {
     }
   } catch (error) { fail(error) }
 }
+function beginConnection(next: TimelineStart) {
+  start = next
+  const attach = encodeLocalMedia({ kind: 'attach', target: next.target }, 3)
+  connection = native.createConnection(next.socketPath, Buffer.from(attach), receive, 3)
+}
 async function retire(drained = false) {
   if (retiring) {
     if (!drained && graceful && !abort) {
-      abort = connection!.close()
-      void abort.catch(() => {})
+      abort = connection?.close()
+      void abort?.catch(() => {})
     }
     return
   }
@@ -97,11 +112,15 @@ port.on('message', (message: TimelineCommand) => {
   try {
     if (message.type === 'close') { void retire(); return }
     if (closing || failed) return
+    if (message.type === 'start') {
+      if (connection) throw new Error('timeline worker already started')
+      beginConnection({ socketPath: message.socketPath, nativeAddonPath: init.nativeAddonPath, target: message.target, token: message.token })
+      return
+    }
     if (message.type === 'accept') connection!.acceptLayout(message.allocation)
     else connection!.sendControl(Buffer.from(message.wire))
   } catch (error) { fail(error) }
 })
-try {
-  const attach = encodeLocalMedia({ kind: 'attach', target: start.target }, 3)
-  connection = native.createConnection(start.socketPath, Buffer.from(attach), receive, 3)
-} catch (error) { fail(error) }
+if (start) {
+  try { beginConnection(start) } catch (error) { fail(error) }
+}

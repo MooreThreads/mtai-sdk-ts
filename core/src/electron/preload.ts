@@ -56,6 +56,7 @@ function installWindowBridge() {
       const element = ensureCanvas()
       if (avatarId !== undefined && avatarId !== nextAvatar) element.style.visibility = 'hidden'
       avatarId = nextAvatar; parent.appendChild(element)
+      if (!receiver) receiver = installAvatarBridge(element)
       observer?.disconnect()
       observer = new ResizeObserver(entries => {
         const size = entries[0]?.contentRect

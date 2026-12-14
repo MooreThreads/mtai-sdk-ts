@@ -14,7 +14,9 @@ struct Lock {
 };
 }
 PipewireOutput::PipewireOutput(Target target,Layout layout,PcmCustody::Notify notify,void* data)
- :target_(std::move(target)),layout_(layout),output_channels_(layout_.channels==1?2u:layout_.channels),notify_(notify),notify_data_(data),callbacks_(callbacks()) {
+ :target_(std::move(target)),layout_(layout),output_channels_(layout_.channels==1?2u:layout_.channels),
+  upsample_factor_(layout_.sample_rate==24000?2u:1u),output_rate_(layout_.sample_rate*upsample_factor_),
+  notify_(notify),notify_data_(data),callbacks_(callbacks()) {
   validate_layout(layout_);if(!notify_)throw ProtocolError("output requires completion notification");
   // SPA raw audio representation, not a new media ceiling.
   if(output_channels_>SPA_AUDIO_MAX_CHANNELS)throw ProtocolError("unsupported SPA channel representation");
@@ -44,12 +46,13 @@ void PipewireOutput::open(){
   custody_=std::make_unique<PcmCustody>(target_,layout_.channels,[this](auto command,void* data){barrier(command,data);},completed,this);
   stream_=pw_stream_new_simple(main,"mtai-avatar-output",pw_properties_new(
     PW_KEY_CONFIG_NAME,"client-rt.conf",
+    PW_KEY_NODE_LATENCY,"256/48000",
     PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Playback",PW_KEY_MEDIA_ROLE,"Communication",nullptr),&callbacks_,this);
   if(!stream_)throw std::runtime_error("PipeWire output allocation failed");
   checked(pw_thread_loop_start(loop_),"start PipeWire output loop");started_=true;
   Lock lock(loop_);
   uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));
-  spa_audio_info_raw info{};info.format=SPA_AUDIO_FORMAT_S16_LE;info.rate=layout_.sample_rate;
+  spa_audio_info_raw info{};info.format=SPA_AUDIO_FORMAT_S16_LE;info.rate=output_rate_;
   info.channels=output_channels_;
   if(output_channels_==2){
     // Explicit FL/FR ensures PipeWire links stereo outputs (including
@@ -93,10 +96,11 @@ void PipewireOutput::state(void* data,pw_stream_state,pw_stream_state value,cons
 }
 void PipewireOutput::format(void* data,uint32_t id,const spa_pod* value) noexcept {
   auto& self=*static_cast<PipewireOutput*>(data);if(id!=SPA_PARAM_Format)return;
+  if(!value){self.format_ready_=false;self.signal();return;}
   spa_audio_info_raw info{};uint32_t type=0,subtype=0;
-  bool parsed=value && spa_format_parse(value,&type,&subtype)>=0 && type==SPA_MEDIA_TYPE_audio && subtype==SPA_MEDIA_SUBTYPE_raw
+  bool parsed=spa_format_parse(value,&type,&subtype)>=0 && type==SPA_MEDIA_TYPE_audio && subtype==SPA_MEDIA_SUBTYPE_raw
       && spa_format_audio_raw_parse(value,&info)>=0 && info.format==SPA_AUDIO_FORMAT_S16_LE
-      && info.rate==self.layout_.sample_rate && info.channels==self.output_channels_;
+      && info.rate==self.output_rate_ && info.channels==self.output_channels_;
   bool positions_ok=self.output_channels_!=2
       || (!(info.flags & SPA_AUDIO_FLAG_UNPOSITIONED)
           && info.position[0]==SPA_AUDIO_CHANNEL_FL && info.position[1]==SPA_AUDIO_CHANNEL_FR);
@@ -106,7 +110,7 @@ void PipewireOutput::format(void* data,uint32_t id,const spa_pod* value) noexcep
 }
 void PipewireOutput::accept_buffer(pw_buffer* buffer){
   auto* spa=buffer->buffer;bool usable=spa && spa->n_datas==1 && spa->datas[0].data && spa->datas[0].chunk
-    && spa->datas[0].maxsize>=size_t(output_channels_)*2;
+    && spa->datas[0].maxsize>=size_t(output_channels_)*2*upsample_factor_;
   auto* info=new BufferInfo{usable};buffer->user_data=info;
   if(usable)++usable_buffers_;else failure(-EINVAL);
   signal();
@@ -135,29 +139,64 @@ void PipewireOutput::process() noexcept {
   auto* buffer=pw_stream_dequeue_buffer(stream_);if(!buffer)return;
   auto* info=static_cast<BufferInfo*>(buffer->user_data);
   const size_t output_stride=size_t(output_channels_)*2;
+  const size_t input_stride=size_t(layout_.channels)*2;
   size_t bytes=0;
+  size_t in_frames=0;
   if(info && info->usable){
     auto& plane=buffer->buffer->datas[0];
-    if(layout_.channels==1 && output_channels_==2){
-      const size_t max_frames=plane.maxsize/output_stride;
-      const size_t mono_bytes=custody_->process(static_cast<uint8_t*>(plane.data),max_frames*2,buffer->requested);
-      const size_t frames=mono_bytes/2;
-      auto* out=static_cast<uint8_t*>(plane.data);
-      for(size_t i=frames;i-->0;){
-        const uint8_t lo=out[i*2],hi=out[i*2+1];
-        out[i*4]=lo;out[i*4+1]=hi;out[i*4+2]=lo;out[i*4+3]=hi;
-      }
-      bytes=frames*output_stride;
-    } else {
-      bytes=custody_->process(static_cast<uint8_t*>(plane.data),plane.maxsize,buffer->requested);
-    }
+    const size_t max_out_frames=plane.maxsize/output_stride;
+    const size_t max_in_frames=max_out_frames/upsample_factor_;
+    const uint64_t req_in=(buffer->requested && upsample_factor_>1)
+        ? (buffer->requested+upsample_factor_-1)/upsample_factor_
+        : buffer->requested;
+    const size_t in_bytes=custody_->process(static_cast<uint8_t*>(plane.data),max_in_frames*input_stride,req_in);
+    in_frames=in_bytes/input_stride;
     // The adapter can still be consuming the last short buffer after handoff.
     // Drain at the first subsequent demand with no remaining timeline samples.
-    if (bytes == 0 && drain_on_pull_.load(std::memory_order_acquire)) {
+    if (in_frames == 0 && drain_on_pull_.load(std::memory_order_acquire)) {
       pull_drain_started_ = true;
       const int status = pw_stream_flush(stream_, true);
       if (status < 0) { error_ = status; completed(this); }
       return;
+    }
+    if(in_frames>0){
+      auto* samples=static_cast<int16_t*>(plane.data);
+      if(upsample_factor_==2){
+        if(layout_.channels==1 && output_channels_==2){
+          const int16_t last_sample=samples[in_frames-1];
+          for(size_t i=in_frames;i-->0;){
+            const int16_t cur=samples[i];
+            const int16_t prv=i>0?samples[i-1]:(has_prev_sample_?prev_samples_[0]:cur);
+            const int16_t mid=static_cast<int16_t>((int32_t(prv)+int32_t(cur))>>1);
+            samples[i*4]=mid;samples[i*4+1]=mid;
+            samples[i*4+2]=cur;samples[i*4+3]=cur;
+          }
+          prev_samples_[0]=last_sample;
+          has_prev_sample_=true;
+        } else {
+          const size_t ch=output_channels_;
+          int16_t next_prev[SPA_AUDIO_MAX_CHANNELS];
+          for(size_t c=0;c<ch;++c)next_prev[c]=samples[(in_frames-1)*ch+c];
+          for(size_t i=in_frames;i-->0;){
+            for(size_t c=ch;c-->0;){
+              const int16_t cur=samples[i*ch+c];
+              const int16_t prv=i>0?samples[(i-1)*ch+c]:(has_prev_sample_?prev_samples_[c]:cur);
+              const int16_t mid=static_cast<int16_t>((int32_t(prv)+int32_t(cur))>>1);
+              samples[(i*2+1)*ch+c]=cur;
+              samples[(i*2)*ch+c]=mid;
+            }
+          }
+          for(size_t c=0;c<ch;++c)prev_samples_[c]=next_prev[c];
+          has_prev_sample_=true;
+        }
+      } else if(layout_.channels==1 && output_channels_==2){
+        auto* out=static_cast<uint8_t*>(plane.data);
+        for(size_t i=in_frames;i-->0;){
+          const uint8_t lo=out[i*2],hi=out[i*2+1];
+          out[i*4]=lo;out[i*4+1]=hi;out[i*4+2]=lo;out[i*4+3]=hi;
+        }
+      }
+      bytes=in_frames*upsample_factor_*output_stride;
     }
     plane.chunk->flags = SPA_CHUNK_FLAG_NONE;
     plane.chunk->offset=0;plane.chunk->stride=uint32_t(output_stride);plane.chunk->size=uint32_t(bytes);
@@ -169,11 +208,11 @@ void PipewireOutput::process() noexcept {
     error_=-EINVAL;completed(this);
   }
   buffer->size=bytes/output_stride;
-  const uint64_t count = buffer->size;
+  const uint64_t count = in_frames;
   int status=pw_stream_queue_buffer(stream_,buffer);
   if(status<0){error_=status;completed(this);return;}
   if (!spans_.empty() && count) {
-    auto span = timed ? output_span(timing, layout_.sample_rate, handed_samples_, count) : std::nullopt;
+    auto span = timed ? output_span(timing, layout_.sample_rate, handed_samples_, count, output_rate_) : std::nullopt;
     handed_samples_ += count;
     if (span) {
       // Every descriptor represents at least one admitted sample. reserve_spans
@@ -260,6 +299,7 @@ void PipewireOutput::stop(const Target& target,const std::string& turn){
     // Protected/unknown handed PCM never enters this branch.
     drain_started_=false;drained_=false;
     checked(pw_stream_flush(stream_,false),"flush cancelled-only output");custody_->stream_reset_completed();
+    has_prev_sample_=false;
     checked(pw_stream_set_active(stream_,true),"resume output after stop");
   }
   custody_->resume();

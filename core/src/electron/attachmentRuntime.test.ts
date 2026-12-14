@@ -209,3 +209,56 @@ it('forwards v3 timeline position observedNs through TimelineWorkerHost to desti
  worker.emit('message', { type: 'position', samplePosition: 1024n, observedNs: 1_042_666_666n, valid: true })
  expect(positions).toHaveLength(2)
 })
+
+it('v3 overlaps graphics preparation and texture bootstrap with worker audioReady before acceptLayout', async () => {
+ mockWorkers.length = 0
+ const native: AvatarNative = {
+  localMediaVersion: 3,
+  claimAllocation: () => ({ fd: 43, close: jest.fn() }),
+  createConnection: jest.fn(),
+  createPlayback: jest.fn(),
+  monotonicNs: () => 123n,
+ }
+ const prepared = deferred()
+ const destination = {
+  frame: {},
+  prepare: jest.fn(async () => { await prepared.promise }),
+  outputPosition: jest.fn(),
+  accepted: jest.fn(async () => {}),
+  retire: jest.fn(async () => {}),
+ }
+ const sendSharedTexture = jest.fn(async () => {})
+ const runtime = new AttachmentRuntime(
+  { ...attachment, localMediaVersion: 3 },
+  '/trusted',
+  native,
+  { importSharedTexture: options => ({ release: () => options.allReferencesReleased() }), sendSharedTexture },
+  destination,
+  () => {},
+  undefined,
+  '/trusted/native.node',
+ )
+ const attaching = runtime.attach()
+ const worker = mockWorkers[0]
+ worker.emit('message', { type: 'layout', wire: encodeLocalMedia(layout, 3) })
+ worker.emit('message', { type: 'layout', wire: encodeLocalMedia({ ...layout, allocation: 8n }, 3) })
+ await tick()
+ // Graphics prepare started immediately without waiting for audioReady.
+ expect(destination.prepare).toHaveBeenCalledTimes(1)
+ prepared.resolve()
+ await tick()
+ await tick()
+ // Both bootstrap probes completed while audioReady is still pending; acceptLayout must wait for audioReady.
+ expect(sendSharedTexture).toHaveBeenCalledTimes(2)
+ expect(worker.postMessage.mock.calls.filter(([m]: any) => m.type === 'accept')).toHaveLength(0)
+
+ worker.emit('message', { type: 'audioReady' })
+ await tick()
+ expect(worker.postMessage.mock.calls.filter(([m]: any) => m.type === 'accept')).toEqual([
+  [{ type: 'accept', allocation: 7n }],
+  [{ type: 'accept', allocation: 8n }],
+ ])
+ worker.emit('message', { type: 'attached' })
+ await attaching
+ await runtime.close()
+})

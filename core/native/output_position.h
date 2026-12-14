@@ -23,16 +23,18 @@ struct OutputSpan {
 };
 
 // pw_time.now and delay describe the same graph cycle. queued and buffered
-// use source frames, while delay uses the graph's fractional tick period.
+// use stream frames (stream_rate when upsampling, otherwise sample_rate), while
+// delay uses the graph's fractional tick period. OutputSpan stays in sample_rate.
 inline std::optional<OutputSpan> output_span(const pw_time& time, uint32_t sample_rate,
-    uint64_t sample_start, uint64_t sample_count) noexcept {
-  if (time.now <= 0 || time.delay < 0 || !sample_rate || !time.rate.num || !time.rate.denom || !sample_count ||
+    uint64_t sample_start, uint64_t sample_count, uint32_t stream_rate = 0) noexcept {
+  const uint32_t queue_rate = stream_rate ? stream_rate : sample_rate;
+  if (time.now <= 0 || time.delay < 0 || !sample_rate || !queue_rate || !time.rate.num || !time.rate.denom || !sample_count ||
       sample_count > std::numeric_limits<uint64_t>::max() - sample_start) return {};
   constexpr uint64_t second = 1000000000;
   const auto frames = static_cast<__uint128_t>(time.queued) + time.buffered;
   const auto ticks = static_cast<__uint128_t>(time.delay) * time.rate.num;
   const auto ns = time.now + (ticks * second + time.rate.denom - 1) / time.rate.denom +
-      (frames * second + sample_rate - 1) / sample_rate;
+      (frames * second + queue_rate - 1) / queue_rate;
   if (ns > std::numeric_limits<uint64_t>::max()) return {};
   return OutputSpan{sample_start, sample_count, static_cast<uint64_t>(ns), sample_rate};
 }

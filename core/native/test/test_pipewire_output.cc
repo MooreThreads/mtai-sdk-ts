@@ -57,7 +57,7 @@ unsigned barrier_count=0,flushes=0,drains=0,destroys=0,stops=0;std::atomic<unsig
 std::atomic<bool> pause_requested{false},drain_requested{false};bool fail_disconnect=false;
 unsigned invalid_media=0;bool unusable_buffer=false;
 std::atomic<unsigned> disconnect_attempts{0};bool disconnect_first_only=false;
-uint32_t queued_chunk_size=0,queued_chunk_offset=0;
+uint32_t queued_chunk_size=0,queued_chunk_offset=0,last_negotiated_rate=0;
 std::mutex rt_mutex;
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
 std::mutex dispatch_mutex;
@@ -92,7 +92,7 @@ size_t process(pw_stream* stream,uint64_t requested) {
   {std::lock_guard<std::mutex> lock(rt_mutex);stream->buffer.requested=requested;stream->dequeuable=true;in_process=true;stream->events->process(stream->data);in_process=false;}
   pump(stream);return stream->chunk.size;
 }
-void reset() {std::lock_guard<std::mutex> lock(setup_mutex);current=nullptr;connected=false;hold_buffer=false;bad_format=false;bad_position=false;hold_pause=false;hold_drain=false;barrier_count=flushes=drains=destroys=stops=0;notifications=0;pause_requested=false;drain_requested=false;fail_disconnect=false;invalid_media=0;unusable_buffer=false;queued_chunk_size=queued_chunk_offset=0;disconnect_attempts=0;disconnect_first_only=false;}
+void reset() {std::lock_guard<std::mutex> lock(setup_mutex);current=nullptr;connected=false;hold_buffer=false;bad_format=false;bad_position=false;hold_pause=false;hold_drain=false;barrier_count=flushes=drains=destroys=stops=0;notifications=0;pause_requested=false;drain_requested=false;fail_disconnect=false;invalid_media=0;unusable_buffer=false;queued_chunk_size=queued_chunk_offset=last_negotiated_rate=0;disconnect_attempts=0;disconnect_first_only=false;}
 Target target{"session","generation","attachment"};
 Layout layout(){Layout p;p.allocation=7;p.width=4;p.height=4;p.fourcc=0x34324241;p.stride=16;p.extent=64;p.row_origin=1;p.color_space=1;p.sample_rate=16000;p.channels=1;p.sample_format=1;return p;}
 ResolvedFrame frame(uint64_t sequence,const std::string& turn,std::vector<uint8_t> pcm){auto count=pcm.size()/2;return {target,Frame{sequence,7,sequence,0,0,count,std::move(pcm)},EffectiveState{turn,true},PhaseDecision{}};}
@@ -127,6 +127,8 @@ void pw_thread_loop_signal(pw_thread_loop* loop,bool){loop->changed.notify_all()
 pw_stream* pw_stream_new_simple(pw_loop* loop,const char*,pw_properties* props,const pw_stream_events* events,void* data) {
   const char* config_name=props?pw_properties_get(props,PW_KEY_CONFIG_NAME):nullptr;
   assert(config_name && std::strcmp(config_name,"client-rt.conf")==0);
+  const char* node_latency=props?pw_properties_get(props,PW_KEY_NODE_LATENCY):nullptr;
+  assert(node_latency && std::strcmp(node_latency,"256/48000")==0);
   pw_properties_free(props);
 #ifdef MTAI_PIPEWIRE_NODE_FIXTURE
   const char* mode=std::getenv("MTAI_TEST_OUTPUT_MODE");
@@ -142,11 +144,12 @@ int pw_stream_connect(pw_stream* stream,pw_direction direction,uint32_t id,pw_st
   assert(direction==PW_DIRECTION_OUTPUT && id==PW_ID_ANY);
   assert(flags==(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS));assert(count==1);
   spa_audio_info_raw info{};assert(spa_format_audio_raw_parse(params[0],&info)>=0);
-  assert(info.format==SPA_AUDIO_FORMAT_S16_LE && info.rate==16000 && info.channels==2
+  assert(info.format==SPA_AUDIO_FORMAT_S16_LE && (info.rate==16000 || info.rate==48000) && info.channels==2
     && !(info.flags & SPA_AUDIO_FLAG_UNPOSITIONED)
     && info.position[0]==SPA_AUDIO_CHANNEL_FL && info.position[1]==SPA_AUDIO_CHANNEL_FR);
+  last_negotiated_rate=info.rate;
   uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));
-  if(bad_format)info.rate=48000;
+  if(bad_format)info.rate=(info.rate==48000?16000:48000);
   if(bad_position){info.flags=SPA_AUDIO_FLAG_UNPOSITIONED;info.position[0]=0;info.position[1]=0;}
   auto* negotiated=spa_format_audio_raw_build(&builder,SPA_PARAM_Format,&info);
   if(invalid_media) {
@@ -491,6 +494,44 @@ extern "C" void mtai_install_fixture(napi_env env,napi_value exports){
   },nullptr,&thread_fault);napi_set_named_property(env,exports,"testThreadFault",thread_fault);
 }
 #endif
+void format_clear_and_renegotiate(){
+  reset();PipewireOutput output(target,layout(),notify,nullptr);output.open();
+  {std::lock_guard<std::recursive_mutex> lock(current->owner->mutex);
+    current->events->param_changed(current->data,SPA_PARAM_Format,nullptr);
+    uint8_t storage[1024];spa_pod_builder builder{};spa_pod_builder_init(&builder,storage,sizeof(storage));
+    spa_audio_info_raw info{};info.format=SPA_AUDIO_FORMAT_S16_LE;info.rate=16000;info.channels=2;
+    info.position[0]=SPA_AUDIO_CHANNEL_FL;info.position[1]=SPA_AUDIO_CHANNEL_FR;
+    auto* negotiated=spa_format_audio_raw_build(&builder,SPA_PARAM_Format,&info);
+    current->events->param_changed(current->data,SPA_PARAM_Format,negotiated);
+  }
+  output.submit(frame(1,"A1",{1,2,3,4}));
+  assert(process(current,2)==8);
+  auto complete=output.collect();assert(complete.size()==1 && complete[0].disposition==PcmDisposition::copied);
+  output.close();
+}
+void native_48khz_upsampling(){
+  reset();auto l=layout();l.sample_rate=24000;
+  PipewireOutput output(target,l,notify,nullptr);output.open();
+  assert(last_negotiated_rate==48000);
+  // 2 mono samples: 100 (0x0064), 200 (0x00c8)
+  output.submit(AudioRange{0,2,{0x64,0x00,0xc8,0x00}});
+  assert(process(current,4)==16);
+  assert(current->buffer.size==4 && current->chunk.stride==4);
+  const int16_t* s=reinterpret_cast<const int16_t*>(current->bytes);
+  // First sample has no prev -> (100, 100), second -> (mid=150, 200)
+  assert(s[0]==100 && s[1]==100 && s[2]==100 && s[3]==100);
+  assert(s[4]==150 && s[5]==150 && s[6]==200 && s[7]==200);
+  // Next callback continuity: 300 (0x012c) -> mid=(200+300)/2=250, cur=300
+  output.submit(AudioRange{2,1,{0x2c,0x01}});
+  assert(process(current,2)==8);
+  assert(current->buffer.size==2);
+  assert(s[0]==250 && s[1]==250 && s[2]==300 && s[3]==300);
+  // Verify output_span uses stream_rate=48000 for queued+buffered and 24000 for OutputSpan
+  pw_time t{};t.now=1000000000;t.rate={1,48000};t.delay=480;t.queued=480;t.buffered=0;
+  auto span=output_span(t,24000,0,240,48000);
+  assert(span && span->sample_rate==24000 && span->presentation_ns==1020000000ULL);
+  output.close();
+}
 #ifndef MTAI_PIPEWIRE_NODE_FIXTURE
-int main(){timeline_tail_drain();acceptance_and_output();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
+int main(){format_clear_and_renegotiate();native_48khz_upsampling();timeline_tail_drain();acceptance_and_output();failed_format();delayed_pause_and_drain();failed_close_retry();idle_error();error_with_success(false);error_with_success(true);wrong_media(1);wrong_media(2);rejected_storage();cancel_wait(false);cancel_wait(true);cancel_paused_wait();async_close_during_open();async_ready_close(false);async_ready_close(true);async_close_during_drain();async_stop_during_eos(false,false);async_stop_during_eos(false,true);async_stop_during_eos(true,false);async_stop_during_eos(true,true);async_stop_pending_device_drain(false);async_stop_pending_device_drain(true);async_retirement_retry();async_command_custody();async_operation_and_retirement_failure();async_construction_faults();async_throwing_failure_notification();async_close_then_throw();async_retry_before_delivery();async_explicit_close_before_operation_failure_delivery();assert(process_allocations==0 && process_frees==0);std::cout<<"PipeWire adapter fake API negotiation/bytes/scoped stop/drain/close/async cancellation passed\n";}
 #endif
