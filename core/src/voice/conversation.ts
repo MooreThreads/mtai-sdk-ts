@@ -413,6 +413,10 @@ export function createConversationConnection(options: ConversationOptions) {
       return
     }
     if (message.type === 'error' && message.code === 'handshake_rejected') { protocolError('client rejected session.start'); return }
+    if (message.type === 'error' && !protocolConfirmed) {
+      fail(new Error(typeof message.message === 'string' && message.message ? message.message : 'voice client startup failed'))
+      return
+    }
     if (canonical === undefined) {
       if (message.type !== 'dh_2d_session_ready' || typeof message.session_id !== 'string'
           || !message.session_id || message.session_id === '.' || message.session_id === '..') {

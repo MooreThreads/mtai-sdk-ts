@@ -321,3 +321,44 @@ test.each([
   expect(Socket.instances).toHaveLength(1)
   await f.session.close()
 })
+
+test('reconnect retries after transient frontend attachment failed error while dh_player is restarting', async () => {
+  const f = fixture()
+  const statuses: string[] = []
+  f.session.on('statuschange', value => statuses.push(value))
+  const first = await f.connected()
+  f.frame(1n)
+  const original = f.targets[0]
+
+  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('producer disconnected before EOS') })
+  await flush()
+  expect(first.readyState).toBe(3)
+  expect(f.session.status).toBe('reconnecting')
+  expect(Socket.instances).toHaveLength(2)
+
+  // Simulate mt-cortex returning transient startup error while dh_player is still exiting.
+  const transient = Socket.instances[1]
+  transient.message({ type: 'error', message: 'frontend attachment failed' })
+  await flush()
+  expect(statuses).not.toContain('failed')
+  expect(f.session.status).toBe('reconnecting')
+  expect(Socket.instances).toHaveLength(2)
+
+  // Existing 2s retry delay in connectVoiceClient opens a fresh attempt and recovers.
+  await jest.advanceTimersByTimeAsync(2000)
+  await flush()
+  expect(Socket.instances).toHaveLength(3)
+  const recovered = Socket.instances[2]
+  recovered.message({ type: 'dh_2d_session_ready', session_id: 'restarted-dh2d' })
+  await flush()
+  f.accept.shift()!()
+  await flush()
+  recovered.message({ type: 'session.state', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION, state: 'connected' })
+  await flush()
+  f.frame(1n)
+  expect(f.session.status).toBe('connected')
+  expect(f.session.mediaStatus).toBe('ready')
+  expect(f.session.sessionId).toBe('restarted-dh2d')
+  expect(statuses).not.toContain('failed')
+  await f.session.close()
+})

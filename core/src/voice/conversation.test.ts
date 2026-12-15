@@ -1111,3 +1111,21 @@ test('shared texture transfer timeout logs bounded cause and clears on reattach'
   await attaching
   await f.connection.close()
 })
+
+test('transient pre-handshake error frame fails retryably instead of raising VoiceProtocolError', async () => {
+  const f = fixture()
+  f.ws.message({ type: 'error', message: 'frontend attachment failed' })
+  await expect(f.connection.ready).rejects.toThrow('frontend attachment failed')
+  const error = await f.connection.failure.catch(caught => caught)
+  expect(error).toBeInstanceOf(Error)
+  expect(error).not.toBeInstanceOf(VoiceProtocolError)
+  await f.connection.close()
+})
+
+test('handshake_rejected remains a terminal VoiceProtocolError', async () => {
+  const f = fixture()
+  f.ws.message({ type: 'error', code: 'handshake_rejected', message: 'unsupported protocol version' })
+  await expect(f.connection.ready).rejects.toBeInstanceOf(VoiceProtocolError)
+  await expect(f.connection.failure).rejects.toBeInstanceOf(VoiceProtocolError)
+  await f.connection.close()
+})
