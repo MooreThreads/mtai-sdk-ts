@@ -164,12 +164,12 @@ test('session overlay container layers above sibling Avatar without blocking cli
   await f.session.close()
 })
 
-test('media failure displays the unified service-outage badge without a retry button and recovers on output switch', async () => {
+test('passive media failure displays the unified service-outage badge without a retry button and clears on recovery', async () => {
   const f = fixture()
   const ws = await f.connected()
   f.frame(1n)
   const original = f.targets[0]
-  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('PipeWire output failed: EIO') })
+  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('avatar WebGL context lost') })
   expect(f.session.mediaStatus).toBe('failed')
   const badge = f.parent.querySelector('[data-mtai-player-error]')
   expect(badge).not.toBeNull()
@@ -177,7 +177,7 @@ test('media failure displays the unified service-outage badge without a retry bu
   expect(badge?.textContent).toContain('服务暂不可用，正在加紧修复')
   expect(badge?.querySelector('button')).toBeNull()
 
-  f.session.observeAudioOutputLifecycle('switched')
+  for (const listener of f.listeners) listener({ type: 'contextRestored', generation: original.generation })
   await flush()
   expect(f.targets).toHaveLength(2)
   expect(f.targets[1].generation).not.toBe(original.generation)
@@ -260,6 +260,9 @@ test('network_notice snapshots render wifi_unstable and network_switching in the
 })
 
 test.each([
+  ['pipewire output failure', (f: ReturnType<typeof fixture>, generation: string) => {
+    for (const listener of f.listeners) listener({ type: 'failed', generation, error: Error('PipeWire output failed: EIO') })
+  }],
   ['shared-texture timeout', (f: ReturnType<typeof fixture>, generation: string) => {
     for (const listener of f.listeners) listener({ type: 'failed', generation, error: Error('transfer shared texture timed out after 1000ms, ensure you have registered receiver at renderer process.') })
   }],
@@ -269,7 +272,7 @@ test.each([
   ['sequence gap', (f: ReturnType<typeof fixture>) => {
     f.frame(3n)
   }],
-])('post-handshake non-hardware media failure (%s) reconnects cleanly with a fresh DH2D session and preserves QR root', async (_label, trigger) => {
+])('post-handshake media failure (%s) reconnects cleanly with a fresh DH2D session and preserves QR root', async (_label, trigger) => {
   const f = fixture()
   const first = await f.connected()
   f.frame(1n)
@@ -306,7 +309,6 @@ test.each([
 })
 
 test.each([
-  'PipeWire output failed: EIO',
   'avatar WebGL context lost',
   'avatar renderer retired',
 ])('passive media failure (%s) retains the open conversation socket without reconnecting', async message => {
@@ -360,5 +362,50 @@ test('reconnect retries after transient frontend attachment failed error while d
   expect(f.session.mediaStatus).toBe('ready')
   expect(f.session.sessionId).toBe('restarted-dh2d')
   expect(statuses).not.toContain('failed')
+  await f.session.close()
+})
+
+test('pipewire-output reconnect clears failed pre-handshake badge while PipeWire restarts and recovers on retry', async () => {
+  const f = fixture()
+  const first = await f.connected()
+  f.frame(1n)
+  const original = f.targets[0]
+
+  ;(f.bridge.attach as jest.Mock).mockImplementationOnce(target => {
+    f.targets.push(target)
+    return Promise.reject(new Error('PipeWire output allocation failed'))
+  })
+
+  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('PipeWire output failed: EIO') })
+  await flush()
+  expect(first.readyState).toBe(3)
+  expect(f.session.status).toBe('reconnecting')
+  expect(Socket.instances).toHaveLength(2)
+
+  // First reconnect attempt hits PipeWire still restarting: attach rejects.
+  const retrying = Socket.instances[1]
+  retrying.message({ type: 'dh_2d_session_ready', session_id: 'restarting-pw' })
+  await flush()
+  expect(retrying.readyState).toBe(3)
+  expect(f.session.status).toBe('reconnecting')
+  expect(f.session.mediaStatus).toBe('loading')
+  expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
+
+  // Existing 2s retry delay opens the next attempt once PipeWire is back.
+  await jest.advanceTimersByTimeAsync(2000)
+  await flush()
+  expect(Socket.instances).toHaveLength(3)
+  const recovered = Socket.instances[2]
+  recovered.message({ type: 'dh_2d_session_ready', session_id: 'recovered-pw' })
+  await flush()
+  f.accept.shift()!()
+  await flush()
+  recovered.message({ type: 'session.state', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION, state: 'connected' })
+  await flush()
+  f.frame(1n)
+  expect(f.session.status).toBe('connected')
+  expect(f.session.mediaStatus).toBe('ready')
+  expect(f.session.sessionId).toBe('recovered-pw')
+  expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
   await f.session.close()
 })

@@ -125,8 +125,17 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
         let unobserve = () => {}
         const current = await withChild(scope, child => connectVoiceClient(logger, { container }, resolved, child, attempt => {
           connection = attempt
-          unobserve = observe(attempt)
-          return unobserve
+          const stop = observe(attempt)
+          unobserve = stop
+          return () => {
+            stop()
+            if (connection === attempt) {
+              connection = undefined
+              snapshots.publish(undefined)
+              if (!closed) setMedia('loading')
+              refreshNotice()
+            }
+          }
         }, binding))
         selectedId = current.sessionId
         try {
@@ -162,10 +171,11 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   return session
 }
 
-/** Hardware/window-gated media failures have external recovery signals or a gone
- * renderer; all other post-handshake media failures reconnect cleanly through
- * the existing session loop instead of leaving the avatar permanently frozen. */
-const PASSIVE_MEDIA_FAILURE_CAUSES = new Set(['pipewire-output', 'webgl-context-lost', 'renderer-unavailable'])
+/** Window/context-gated media failures have in-process recovery signals or a
+ * gone renderer; all other post-handshake media failures (including PipeWire
+ * output failures) reconnect cleanly through the existing session loop instead
+ * of leaving the avatar permanently frozen. */
+const PASSIVE_MEDIA_FAILURE_CAUSES = new Set(['webgl-context-lost', 'renderer-unavailable'])
 
 /** Existing scheduled reconnect policy: idle at interval, otherwise next
  * sleeping/listening observation after the same interval. No media timer. */
