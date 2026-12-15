@@ -162,6 +162,11 @@ export function createDH2DSession(parent: HTMLElement, config?: DH2DSessionConfi
   return session
 }
 
+/** Hardware/window-gated media failures have external recovery signals or a gone
+ * renderer; all other post-handshake media failures reconnect cleanly through
+ * the existing session loop instead of leaving the avatar permanently frozen. */
+const PASSIVE_MEDIA_FAILURE_CAUSES = new Set(['pipewire-output', 'webgl-context-lost', 'renderer-unavailable'])
+
 /** Existing scheduled reconnect policy: idle at interval, otherwise next
  * sleeping/listening observation after the same interval. No media timer. */
 async function untilFailed(connection: VoiceClientConnection, reconnectInterval: number, scope: ReturnType<typeof abortable>) {
@@ -173,8 +178,11 @@ async function untilFailed(connection: VoiceClientConnection, reconnectInterval:
     status = message.status
     if (reconnectInterval > 0 && ['sleeping', 'listening'].includes(status) && Date.now() - start > reconnectInterval) finish()
   })
+  const offMedia = connection.on('mediaStatus', media => {
+    if (media === 'failed' && !PASSIVE_MEDIA_FAILURE_CAUSES.has(connection.mediaFailureCause ?? '')) finish()
+  })
   const timer = reconnectInterval > 0 ? setTimeout(() => { if (status === 'sleeping') finish() }, reconnectInterval) : undefined
   try { await Promise.race([done, connection.failure]) }
   catch (error) { if (error instanceof VoiceProtocolError) throw error }
-  finally { if (timer !== undefined) clearTimeout(timer); off(); unregister() }
+  finally { if (timer !== undefined) clearTimeout(timer); offMedia(); off(); unregister() }
 }

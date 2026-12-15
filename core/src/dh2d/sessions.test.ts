@@ -60,10 +60,12 @@ test('view remount preserves conversation, QR hierarchy, native audio owner and 
   await f.session.send({ type: 'wakeup', text: 'hello' }); expect(ws.sent.some(message => message.type === 'conversation.start')).toBe(true)
   expect(ws.readyState).toBe(1); await f.session.close()
 })
-test('media failure retains conversation and explicit attachment retry uses a fresh identity', async () => {
+test('hardware-gated media failure retains conversation and explicit attachment retry uses a fresh identity', async () => {
   const f = fixture(); const ws = await f.connected(); const original = f.targets[0]
-  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('graphics failed') })
+  for (const listener of f.listeners) listener({ type: 'failed', generation: original.generation, error: Error('avatar WebGL context lost') })
+  await flush()
   expect(f.session.mediaStatus).toBe('failed'); expect(f.session.status).toBe('connected'); expect(ws.readyState).toBe(1)
+  expect(Socket.instances).toHaveLength(1)
   const attaching = f.session.attachMedia(); await flush(); expect(f.targets[1].generation).not.toBe(original.generation); f.accept.shift()!(); await attaching
   expect(ws.sent.filter(message => message.type === 'session.start')).toHaveLength(1); await f.session.close()
 })
@@ -254,5 +256,68 @@ test('network_notice snapshots render wifi_unstable and network_switching in the
   })
   await flush()
   expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
+  await f.session.close()
+})
+
+test.each([
+  ['shared-texture timeout', (f: ReturnType<typeof fixture>, generation: string) => {
+    for (const listener of f.listeners) listener({ type: 'failed', generation, error: Error('transfer shared texture timed out after 1000ms, ensure you have registered receiver at renderer process.') })
+  }],
+  ['producer disconnect', (f: ReturnType<typeof fixture>, generation: string) => {
+    for (const listener of f.listeners) listener({ type: 'failed', generation, error: Error('producer disconnected before EOS') })
+  }],
+  ['sequence gap', (f: ReturnType<typeof fixture>) => {
+    f.frame(3n)
+  }],
+])('post-handshake non-hardware media failure (%s) reconnects cleanly with a fresh DH2D session and preserves QR root', async (_label, trigger) => {
+  const f = fixture()
+  const first = await f.connected()
+  f.frame(1n)
+  const qr = f.parent.querySelector('#mt_dh2d_container')!.firstElementChild
+  expect(qr).not.toBeNull()
+  const original = f.targets[0]
+
+  trigger(f, original.generation)
+  await flush()
+
+  expect(first.readyState).toBe(3)
+  expect(f.bridge.stop).toHaveBeenCalledWith({ generation: original.generation, reason: 'detach' })
+  expect(f.session.status).toBe('reconnecting')
+  expect(f.session.mediaStatus).toBe('loading')
+  expect(f.parent.querySelector('[data-mtai-player-error]')).toBeNull()
+  expect(Socket.instances).toHaveLength(2)
+
+  const replacement = Socket.instances[1]
+  replacement.message({ type: 'dh_2d_session_ready', session_id: 'replacement' })
+  await flush()
+  expect(f.targets).toHaveLength(2)
+  expect(f.targets[1].dh2dSessionId).toBe('replacement')
+  expect(f.targets[1].generation).not.toBe(original.generation)
+  f.accept.shift()!()
+  await flush()
+  replacement.message({ type: 'session.state', session_id: 'avatar-channel-session', protocol_version: PROTOCOL_VERSION, state: 'connected' })
+  await flush()
+  f.frame(1n)
+  expect(f.session.status).toBe('connected')
+  expect(f.session.mediaStatus).toBe('ready')
+  expect(f.session.sessionId).toBe('replacement')
+  expect(f.parent.querySelector('#mt_dh2d_container')!.firstElementChild).toBe(qr)
+  await f.session.close()
+})
+
+test.each([
+  'PipeWire output failed: EIO',
+  'avatar WebGL context lost',
+  'avatar renderer retired',
+])('passive media failure (%s) retains the open conversation socket without reconnecting', async message => {
+  const f = fixture()
+  const ws = await f.connected()
+  f.frame(1n)
+  for (const listener of f.listeners) listener({ type: 'failed', generation: f.targets[0].generation, error: Error(message) })
+  await flush()
+  expect(f.session.status).toBe('connected')
+  expect(f.session.mediaStatus).toBe('failed')
+  expect(ws.readyState).toBe(1)
+  expect(Socket.instances).toHaveLength(1)
   await f.session.close()
 })

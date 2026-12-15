@@ -1084,3 +1084,30 @@ test('close rejects pending text input and clears its timer', async () => {
     jest.useRealTimers()
   }
 })
+
+test('shared texture transfer timeout logs bounded cause and clears on reattach', async () => {
+  const error = jest.fn()
+  const f = fixture({ logger: { log() {}, error, push() { return this } } as any })
+  const first = await f.connected()
+  f.host.frame(first, 1)
+  f.host.listener?.({
+    type: 'failed',
+    generation: first.generation,
+    error: new Error('transfer shared texture timed out after 1000ms, ensure you have registered receiver at renderer process.'),
+  })
+  expect(f.connection.mediaStatus).toBe('failed')
+  expect(f.connection.mediaFailureCause).toBe('shared-texture-transfer')
+  expect(error).toHaveBeenCalledWith('Avatar media failure', {
+    generation: first.generation,
+    origin: 'host-event',
+    cause: 'shared-texture-transfer',
+  })
+  const requested = f.host.nextAttach.promise
+  const attaching = f.connection.attachMedia()
+  const next = await requested
+  expect(f.connection.mediaStatus).toBe('loading')
+  expect(f.connection.mediaFailureCause).toBeUndefined()
+  f.host.accept(next)
+  await attaching
+  await f.connection.close()
+})

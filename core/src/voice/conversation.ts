@@ -83,6 +83,7 @@ export function createConversationConnection(options: ConversationOptions) {
   let localMediaVersion: 2 | 3 = 2
   let target: AvatarAttachment | undefined
   let mediaHealthy = false, mediaStatus: AvatarStatus = 'loading'
+  let lastMediaFailureCause: string | undefined
   let mediaStatusRevision = 0
   let mediaStatusListeners: ((status: AvatarStatus) => void)[] = []
   let lastSequence = 0n
@@ -128,6 +129,7 @@ export function createConversationConnection(options: ConversationOptions) {
   const toolHandler = options.voice.frontendToolHandler ?? options.binding?.handler ?? ownedBinding?.handler
 
   function setMediaStatus(status: AvatarStatus) {
+    if (status !== 'failed') lastMediaFailureCause = undefined
     if (disposed || mediaStatus === status) return
     mediaStatus = status
     const revision = ++mediaStatusRevision
@@ -146,16 +148,21 @@ export function createConversationConnection(options: ConversationOptions) {
     if (mediaStatus !== 'ready') attachedRecoveryRevision = recoveryRevision
     setMediaStatus('ready')
   }
+  function mediaFailureCause(error?: unknown, sequence?: bigint): string {
+    if (sequence !== undefined) return 'sequence-gap'
+    const message = error instanceof Error ? error.message : ''
+    return message.startsWith('PipeWire ') || message.includes('PipeWire') ? 'pipewire-output'
+      : message === 'avatar WebGL context lost' ? 'webgl-context-lost'
+      : message.startsWith('connect local media:') ? 'local-media-connect'
+      : message === 'avatar renderer unavailable' || message === 'avatar renderer retired' ? 'renderer-unavailable'
+      : message.startsWith('producer detached:') || message === 'producer disconnected before EOS' ? 'producer-disconnected'
+      : message.includes('transfer shared texture timed out') ? 'shared-texture-transfer'
+      : error instanceof Error ? 'error' : 'unknown'
+  }
   function logMediaFailure(generation: string, origin: 'host-event' | 'attach' | 'sequence-gap' | 'stop',
     error?: unknown, sequence?: bigint) {
     try {
-      const message = error instanceof Error ? error.message : ''
-      const cause = message.startsWith('PipeWire ') || message.includes('PipeWire') ? 'pipewire-output'
-        : message === 'avatar WebGL context lost' ? 'webgl-context-lost'
-        : message.startsWith('connect local media:') ? 'local-media-connect'
-        : message === 'avatar renderer unavailable' || message === 'avatar renderer retired' ? 'renderer-unavailable'
-        : message.startsWith('producer detached:') || message === 'producer disconnected before EOS' ? 'producer-disconnected'
-        : error instanceof Error ? 'error' : 'unknown'
+      const cause = mediaFailureCause(error, sequence)
       const detail = sequence === undefined ? { cause }
         : { expectedSequence: (lastSequence + 1n).toString(), observedSequence: sequence.toString() }
       options.logger.error('Avatar media failure', { generation, origin, ...detail })
@@ -166,6 +173,7 @@ export function createConversationConnection(options: ConversationOptions) {
     if (disposed || target?.generation !== generation || !mediaHealthy) return
     const revision = mediaRevision
     mediaHealthy = false
+    lastMediaFailureCause = mediaFailureCause(error, sequence)
     logMediaFailure(generation, origin, error, sequence)
     if (disposed || target?.generation !== generation) return
     setMediaStatus('failed')
@@ -546,6 +554,7 @@ export function createConversationConnection(options: ConversationOptions) {
     get connected() { return protocolConfirmed && !disposed },
     get transportOpen() { return protocolConfirmed && !disposed && ws.readyState === 1 },
     get mediaStatus() { return mediaStatus },
+    get mediaFailureCause() { return lastMediaFailureCause },
     async send(message: DHInputMessage) {
       if (disposed) throw new Error('Trying to send message after connection is closed')
       await sendVoiceClientMessage({ send: data => {
