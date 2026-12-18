@@ -322,11 +322,32 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
     if (refreshId !== undefined) cancelAnimationFrame(refreshId)
     refreshId = undefined; positionAnchor = undefined; unusedRefresh = false
     const owned = receiver
-    retirement = Promise.resolve().then(async () => {
-      await owned?.close()
+    let closing: Promise<void>
+    try { closing = owned?.close() ?? Promise.resolve() }
+    catch (error) { closing = Promise.reject(error) }
+    retirement = closing.then(() => {
       if (receiver === owned) { receiver = undefined; prepared = undefined }
     })
     return retirement
+  }
+  const teardown = (notifyMain: boolean) => {
+    if (disposed) return closeReceiver()
+    if (notifyMain) ports.ipc.send(avatarChannels.disposed, { target: prepared?.target })
+    disposed = true
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', onPageHide)
+    }
+    canvas.removeEventListener('webglcontextlost', onContextLost)
+    canvas.removeEventListener('webglcontextrestored', onContextRestored)
+    ports.ipc.removeListener(avatarChannels.position, position)
+    ports.ipc.removeListener(avatarChannels.visibility, visibility)
+    ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
+    subMsChannel?.port1.close(); subMsChannel?.port2.close()
+    return closeReceiver().then(() => { cover.dispose() })
+  }
+  const onPageHide = () => { void teardown(false).catch(() => {}) }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', onPageHide)
   }
   const retire = (_event: unknown, target: AttachmentKey) => {
     if (!prepared || !same(target, prepared.target)) { ports.ipc.send(avatarChannels.retired, { target }); return }
@@ -370,16 +391,6 @@ export function installAvatarBridge(canvas?: HTMLCanvasElement, input?: PreloadP
       const scale = Math.min(width / layout.width, height / layout.height)
       cover.resize(Math.round(layout.width * scale), Math.round(layout.height * scale))
     },
-    async dispose() { if (disposed) return closeReceiver()
-      ports.ipc.send(avatarChannels.disposed, { target: prepared?.target })
-      disposed = true
-      canvas.removeEventListener('webglcontextlost', onContextLost)
-      canvas.removeEventListener('webglcontextrestored', onContextRestored)
-      ports.ipc.removeListener(avatarChannels.position, position)
-      ports.ipc.removeListener(avatarChannels.visibility, visibility)
-      ports.ipc.removeListener(avatarChannels.prepare, prepare); ports.ipc.removeListener(avatarChannels.retire, retire)
-      subMsChannel?.port1.close(); subMsChannel?.port2.close()
-      await closeReceiver(); cover.dispose()
-    },
+    dispose() { return teardown(true) },
   }
 }

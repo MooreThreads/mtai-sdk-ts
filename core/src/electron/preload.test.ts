@@ -753,3 +753,31 @@ it('keeps the pending sample wake when feedback arrives just after the target', 
     await f.bridge.dispose()
   } finally { raf.restore(); jest.useRealTimers() }
 })
+
+it('synchronously releases queued v3 shared textures on pagehide without poisoning a navigating host', async () => {
+  const raf = mockRaf()
+  try {
+    const f = fixture()
+    f.handlers.get(avatarChannels.prepare)!(null, { target, layouts: layouts24k, version: 3 })
+    await f.receive(0n); await f.receive(0n, 'g', 8n)
+    f.release.mockClear(); submit.mockClear(); f.messages.length = 0
+
+    // Two double-buffered pictures are queued waiting for their audio positions.
+    await f.receive(1n, 'g', 7n, 1000n)
+    await f.receive(2n, 'g', 8n, 1960n)
+    expect(f.release).not.toHaveBeenCalled()
+
+    // Document unloads on reload (Ctrl+R): held textures must release synchronously
+    // inside the pagehide turn, without sending avatarChannels.disposed to main.
+    window.dispatchEvent(new Event('pagehide'))
+    expect(f.release).toHaveBeenCalledTimes(2)
+    expect(f.messages.some(([channel]) => channel === avatarChannels.disposed)).toBe(false)
+    expect(f.handlers.size).toBe(0)
+
+    // Any late shared texture arriving before context teardown is released immediately.
+    await f.receive(3n, 'g', 7n, 2920n)
+    expect(f.release).toHaveBeenCalledTimes(3)
+    expect(submit).not.toHaveBeenCalled()
+    expect(f.messages).toEqual([])
+  } finally { raf.restore() }
+})
